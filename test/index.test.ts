@@ -2004,6 +2004,82 @@ describe("entry", () => {
         expect(code).toContain("this._level === 0");
     });
 
+    it("renames the hidden members of a public class", () => {
+        const code = transformProject(
+            {
+                "index.ts": `
+                    export class Tree {
+                        /** @hidden */
+                        public index = new Map<string, Tree>();
+
+                        /**
+                         * @hidden
+                         */
+                        constructor({ id }: { id: string }) {
+                            this.addToIndex(id);
+                        }
+
+                        /** @internal */
+                        public addToIndex(id: string): void {
+                            this.index.set(id, this);
+                        }
+
+                        public open(): void {}
+                    }
+                `,
+            },
+            "index.ts",
+            entryOptions,
+        );
+
+        expect(code).toContain("_index = new Map()");
+        expect(code).toContain("this._addToIndex(id)");
+        expect(code).toContain("_addToIndex(id) {");
+        expect(code).toContain("open() {}");
+        // The constructor is how users create a Tree: its keys stay.
+        expect(code).toContain("constructor({\n    id\n  })");
+    });
+
+    it("keeps the hidden fields of a class whose instances are enumerated", () => {
+        const code = transformProject(
+            {
+                "index.ts": `
+                    class Base {
+                        /** @hidden */
+                        public level = 0;
+                    }
+
+                    export class Node extends Base {
+                        /** @hidden */
+                        public index = new Map<string, Node>();
+
+                        /** @hidden */
+                        public addToIndex(id: string): void {
+                            this.index.set(id, this);
+                        }
+
+                        public getData(): string[] {
+                            const keys: string[] = [];
+
+                            for (const key in this) {
+                                keys.push(key);
+                            }
+
+                            return keys;
+                        }
+                    }
+                `,
+            },
+            "index.ts",
+            entryOptions,
+        );
+
+        expect(code).toContain("index = new Map()");
+        expect(code).not.toContain("_index");
+        expect(code).toContain("level = 0");
+        expect(code).toContain("_addToIndex(id) {");
+    });
+
     it("keeps a class member that structurally implements a public interface", () => {
         const code = transformProject(
             {

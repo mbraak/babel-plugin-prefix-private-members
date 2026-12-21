@@ -50,7 +50,9 @@ Options
                     into or out of shares the decision of the property on
                     the other side; one that flows to `any`, `unknown`, an
                     index signature, `obj[key]` or `in` keeps its name. See
-                    `buildAnalysis`.
+                    `buildAnalysis`. A member tagged `@hidden` or `@internal`
+                    is not part of the API (a field only while no instance of
+                    its class is enumerated).
     excludeClasses  array, default []: names of the classes whose public
                     members keep their names.
     excludeFunctions
@@ -207,6 +209,11 @@ interface Analysis {
     decisions: Map<string, boolean>;
     /** The classes that the public API reaches. */
     publicClasses: Set<string>;
+    /**
+     * The classes whose instances are enumerated (`for in`, `Object.keys`,
+     * `obj[key]`, passed to `unknown`): their fields are read by name.
+     */
+    enumeratedClasses: Set<string>;
     /** The property declarations that the public API reaches. */
     publicProperties: Set<string>;
 }
@@ -426,6 +433,13 @@ const isPrivateOrProtected = (node: ts.Declaration): boolean => {
         ts.getNameOfDeclaration(node)?.kind === ts.SyntaxKind.PrivateIdentifier
     );
 };
+
+// A member that the documentation hides: `@hidden` (TypeDoc) or `@internal`
+// (TSDoc). Public to the files of the library only.
+const HIDDEN_TAGS = new Set(["hidden", "internal"]);
+
+const isHidden = (node: ts.Node): boolean =>
+    ts.getJSDocTags(node).some((tag) => HIDDEN_TAGS.has(tag.tagName.text));
 
 const isTypeReference = (type: ts.Type): type is ts.TypeReference =>
     (type.flags & ts.TypeFlags.Object) !== 0 &&
@@ -1360,7 +1374,31 @@ export default function prefixPrivateMembers(
                     return isRenamedMember(
                         name,
                         getAccessibility(own),
-                        renamesPublicMembers(classNode, analysis),
+                        renamesPublicMembers(classNode, analysis) ||
+                            isHiddenMember(classNode, own),
+                    );
+                };
+
+                // In entry mode, a hidden member of a public class is
+                // internal: a method always, a field only when no instance
+                // of the class is enumerated, as its name shows there.
+                const isHiddenMember = (
+                    classNode: ts.ClassLikeDeclaration,
+                    member: ts.Declaration,
+                ): boolean => {
+                    if (!analysis || !isHidden(member)) {
+                        return false;
+                    }
+
+                    const isField =
+                        ts.isPropertyDeclaration(member) ||
+                        ts.isParameter(member);
+
+                    return (
+                        !isField ||
+                        !analysis.enumeratedClasses.has(
+                            getDeclarationKey(classNode),
+                        )
                     );
                 };
 
@@ -1612,7 +1650,8 @@ export default function prefixPrivateMembers(
 
                             if (
                                 !declarations.some(isProjectDeclaration) ||
-                                declarations.some(isPrivateOrProtected)
+                                declarations.some(isPrivateOrProtected) ||
+                                declarations.every(isHidden)
                             ) {
                                 continue;
                             }
@@ -1673,6 +1712,7 @@ export default function prefixPrivateMembers(
                     const result: Analysis = {
                         decisions: new Map(),
                         publicClasses: new Set(),
+                        enumeratedClasses: new Set(),
                         publicProperties: new Set(),
                     };
 
@@ -1743,6 +1783,26 @@ export default function prefixPrivateMembers(
 
                     const escaped = new Set<ts.Type>();
 
+                    // An enumerated instance shows the fields of its base
+                    // classes too.
+                    const markEnumerated = (
+                        classNode: ts.ClassLikeDeclaration,
+                    ): void => {
+                        const key = getDeclarationKey(classNode);
+
+                        if (result.enumeratedClasses.has(key)) {
+                            return;
+                        }
+
+                        result.enumeratedClasses.add(key);
+
+                        const base = getBaseClass(classNode);
+
+                        if (base && "classNode" in base) {
+                            markEnumerated(base.classNode);
+                        }
+                    };
+
                     // A value whose names are read at runtime: the
                     // properties of its type keep their names, deeply. The
                     // members of a class are left to the class.
@@ -1754,11 +1814,16 @@ export default function prefixPrivateMembers(
                         escaped.add(type);
 
                         for (const part of flattenUnion(type)) {
-                            if (
-                                !isObjectLike(part) ||
-                                (part.getSymbol()?.flags ?? 0) &
-                                    ts.SymbolFlags.Class
-                            ) {
+                            const symbol = part.getSymbol();
+
+                            if (symbol && symbol.flags & ts.SymbolFlags.Class) {
+                                symbol.declarations
+                                    ?.filter(ts.isClassLike)
+                                    .forEach(markEnumerated);
+                                continue;
+                            }
+
+                            if (!isObjectLike(part)) {
                                 continue;
                             }
 

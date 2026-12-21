@@ -10,6 +10,9 @@
   keeps its name when a value flows between it and something that must keep
   its name: the public API, a lib or package type, or `any`, `unknown`, an
   index signature, `obj[key]`, `in` or `for ... in`.
+- With `entry`, a public member tagged `@hidden` or `@internal` is renamed
+  like a member of an internal class. A hidden field stays when instances of
+  its class are enumerated, where its name is visible.
 
 ## 0.3.1
 
