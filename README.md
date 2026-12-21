@@ -219,7 +219,12 @@ at runtime. That last one covers a value that is passed or assigned to `any`,
 `unknown`, `object`, `{}` or a type with an index signature
 (`JSON.stringify(state)`, `Object.keys(flags)`,
 `Record<string, unknown>`), a value read with `obj[key]`, one checked with
-`"key" in obj`, and one iterated with `for ... in`.
+`"key" in obj`, and one iterated with `for ... in`. An escape reaches the
+values inside: the elements of an array, `Map`, `Set` or `Promise`, and the
+values of an index signature (`JSON.stringify(Object.fromEntries(map))`). It
+also goes through generics: when a generic function or class lets its `T`
+escape (`<T>(value: T) => JSON.stringify(value)`,
+`JSON.parse(text) as T`), every type passed in for that `T` keeps its names.
 
 The plugin can't see a name written as a string that isn't an object
 access, such as `key === "top"` for a `key: keyof HitArea` that is then used
