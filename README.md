@@ -188,6 +188,24 @@ const area: HitArea = { top: 0, node }; //  ->  { _top: 0, _node: node }
 `entry` implies `prefixPublicMembers`; `excludeClasses` and `excludeMembers`
 still apply on top of it.
 
+A public member tagged `@hidden` (TypeDoc) or `@internal` (TSDoc) is not part
+of the API: it is public only so that the library's own files can use it, and
+it is renamed like a member of an internal class.
+
+```ts
+export class Node {
+    /** @hidden */
+    public addNodeToIndex(node: Node): void {} //  ->  _addNodeToIndex
+}
+```
+
+A hidden method is always renamed. A hidden field is renamed only when no
+instance of the class is enumerated (`for ... in`, `Object.keys`, `obj[key]`,
+passed to `unknown`), because there its name is visible at runtime. Constructors
+are never affected: `new Node(...)` is how users create one, documented or not.
+Code outside the library that uses a hidden member breaks, which is what the
+tag says.
+
 TypeScript types are structural, so an object can reach an interface without
 being written as one: an object literal stored in a variable first, a class
 instance, a `DOMRect` assigned to a `{ top, left }` interface. The plugin
