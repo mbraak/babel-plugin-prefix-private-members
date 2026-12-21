@@ -2336,6 +2336,119 @@ describe("entry", () => {
         expect(tree).toContain("_focus() {}");
     });
 
+    // The way tree-element wires its handlers: the tree passes itself, a
+    // collaborator and its options object, typed as a Pick of a public type.
+    it("renames what a handler uses of the tree, a collaborator and options", () => {
+        const files = {
+            "handler.ts": `
+                import type { TreeOptions } from "./options";
+
+                export type HandlerOptions = Pick<TreeOptions, "multiSelect">;
+
+                export interface HandlerSelection {
+                    select(): void;
+                    toggle(): void;
+                }
+
+                export interface HandlerTree {
+                    focusNode(): void;
+                    getTree(): number;
+                }
+
+                export class Handler {
+                    private options: HandlerOptions;
+                    private selection: HandlerSelection;
+                    private tree: HandlerTree;
+
+                    constructor(
+                        tree: HandlerTree,
+                        selection: HandlerSelection,
+                        options: HandlerOptions,
+                    ) {
+                        this.tree = tree;
+                        this.selection = selection;
+                        this.options = options;
+                    }
+
+                    public run(): number {
+                        if (this.options.multiSelect) {
+                            this.selection.toggle();
+                            this.tree.focusNode();
+                        } else {
+                            this.selection.select();
+                        }
+
+                        return this.tree.getTree();
+                    }
+                }
+            `,
+            "index.ts": `
+                import { Handler } from "./handler";
+                import { Selection } from "./selection";
+                import type { TreeOptions } from "./options";
+
+                export type { TreeOptions } from "./options";
+
+                export class Tree {
+                    private handler: Handler;
+                    private options: TreeOptions;
+                    private selection: Selection;
+
+                    constructor(options: TreeOptions) {
+                        this.options = options;
+                        this.selection = new Selection();
+                        this.handler = new Handler(
+                            this,
+                            this.selection,
+                            this.options,
+                        );
+                    }
+
+                    /** @hidden */
+                    public focusNode(): void {}
+
+                    public getTree(): number {
+                        return this.handler.run();
+                    }
+                }
+            `,
+            "options.ts": `
+                export interface TreeOptions {
+                    multiSelect: boolean;
+                }
+            `,
+            "selection.ts": `
+                export class Selection {
+                    public select(): void {}
+
+                    public toggle(): void {}
+                }
+            `,
+        };
+
+        const handler = transformProject(files, "handler.ts", entryOptions);
+
+        // multiSelect is an option, getTree is public API of Tree.
+        expect(handler).toContain("this._options.multiSelect");
+        expect(handler).toContain("return this._tree.getTree();");
+        // focusNode is hidden; Selection is not public API.
+        expect(handler).toContain("this._tree._focusNode();");
+        expect(handler).toContain("this._selection._select();");
+        expect(handler).toContain("this._selection._toggle();");
+        expect(handler).toContain("_run() {");
+
+        const tree = transformProject(files, "index.ts", entryOptions);
+
+        expect(tree).toContain("_focusNode() {}");
+        expect(tree).toContain("getTree() {");
+        expect(tree).toContain("return this._handler._run();");
+
+        const selection = transformProject(files, "selection.ts", entryOptions);
+
+        expect(selection).toContain("_select() {}");
+        expect(selection).toContain("_toggle() {}");
+    });
+
     it("keeps an interface that a generic value without constraint reaches", () => {
         const code = transformProject(
             {
