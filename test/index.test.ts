@@ -2136,6 +2136,159 @@ describe("entry", () => {
         );
     });
 
+    it("follows internal types through Map, Set and Promise", () => {
+        const code = transformProject(
+            {
+                "index.ts": `
+                    interface Area {
+                        bottom: number;
+                        top: number;
+                    }
+
+                    interface Item {
+                        id: string;
+                    }
+
+                    const areas = new Map<string, Area>();
+                    const items = new Set<Item>();
+                    const load = async (): Promise<Item> => ({ id: "a" });
+
+                    export const run = async (): Promise<number> => {
+                        areas.set("a", { bottom: 2, top: 1 });
+                        items.add({ id: "b" });
+
+                        const item = await load();
+                        let total = item.id.length;
+
+                        for (const i of items) {
+                            total += i.id.length;
+                        }
+
+                        const area = areas.get("a");
+
+                        return total + (area ? area.top + area.bottom : 0);
+                    };
+                `,
+            },
+            "index.ts",
+            entryOptions,
+        );
+
+        expect(code).toMatch(/areas\.set\("a", \{\s*_bottom: 2,\s*_top: 1/);
+        expect(code).toMatch(/items\.add\(\{\s*_id: "b"/);
+        expect(code).toMatch(/async \(\) => \(\{\s*_id: "a"/);
+        expect(code).toContain("item._id.length");
+        expect(code).toContain("i._id.length");
+        expect(code).toContain("area._top + area._bottom");
+    });
+
+    it("keeps the names of what a container serializes", () => {
+        const code = transformProject(
+            {
+                "index.ts": `
+                    interface Saved {
+                        open: string[];
+                    }
+
+                    interface Entry {
+                        label: string;
+                    }
+
+                    const store = new Map<string, Saved>();
+                    const entries = new Map<string, Entry>();
+
+                    export const save = (): string => {
+                        store.set("a", { open: [] });
+                        entries.set("b", { label: "x" });
+
+                        return (
+                            JSON.stringify(store.get("a")) +
+                            JSON.stringify(Object.fromEntries(entries))
+                        );
+                    };
+                `,
+            },
+            "index.ts",
+            entryOptions,
+        );
+
+        expect(code).toMatch(/store\.set\("a", \{\s*open: \[\]/);
+        // Object.fromEntries gives an index signature of Entry.
+        expect(code).toMatch(/entries\.set\("b", \{\s*label: "x"/);
+    });
+
+    it("keeps the names of what a generic helper serializes or parses", () => {
+        const code = transformProject(
+            {
+                "index.ts": `
+                    interface Entry {
+                        label: string;
+                    }
+
+                    interface Loaded {
+                        name: string;
+                    }
+
+                    interface Kept {
+                        title: string;
+                    }
+
+                    const save = <T,>(value: T): string => JSON.stringify(value);
+                    const load = <T,>(text: string): T => JSON.parse(text) as T;
+                    const keep = <T,>(value: T): T => value;
+                    const log = <T extends Bounded>(value: T): string =>
+                        JSON.stringify(value);
+
+                    interface Bounded {
+                        size: number;
+                    }
+
+                    class Store<T> {
+                        private items: T[] = [];
+
+                        public add(item: T): void {
+                            this.items.push(item);
+                        }
+
+                        public save(): string {
+                            return JSON.stringify(this.items);
+                        }
+                    }
+
+                    interface Stored {
+                        key: string;
+                    }
+
+                    export const run = (): string => {
+                        const loaded = load<Loaded>("{}");
+                        const kept = keep<Kept>({ title: "k" });
+                        const store = new Store<Stored>();
+
+                        store.add({ key: "s" });
+
+                        return (
+                            log({ size: 1 }) +
+                            save<Entry>({ label: "x" }) +
+                            loaded.name +
+                            kept.title +
+                            store.save()
+                        );
+                    };
+                `,
+            },
+            "index.ts",
+            entryOptions,
+        );
+
+        expect(code).toMatch(/save\(\{\s*label: "x"/);
+        expect(code).toContain("loaded.name");
+        expect(code).toMatch(/add\(\{\s*key: "s"/);
+        expect(code).toMatch(/log\(\{\s*size: 1/);
+        // Passing through a generic that does not serialize is no escape.
+        expect(code).toMatch(/keep\(\{\s*_title: "k"/);
+        expect(code).toContain("kept._title");
+    });
+
     it("keeps a class member that structurally implements a public interface", () => {
         const code = transformProject(
             {

@@ -1811,6 +1811,12 @@ export default function prefixPrivateMembers(
 
                     const escaped = new Set<ts.Type>();
 
+                    // The type parameters of generic functions whose values
+                    // escape in the body: `JSON.stringify(value: T)`,
+                    // `JSON.parse(text) as T`. What a call passes in or gets
+                    // out in their place escapes too, see `escapeGenericCalls`.
+                    const escapingTypeParameters = new Set<ts.Type>();
+
                     // An enumerated instance shows the fields of its base
                     // classes too.
                     const markEnumerated = (
@@ -1842,6 +1848,20 @@ export default function prefixPrivateMembers(
                         escaped.add(type);
 
                         for (const part of flattenUnion(type)) {
+                            if (part.flags & ts.TypeFlags.TypeParameter) {
+                                escapingTypeParameters.add(part);
+
+                                // `this` in a class, or `T extends Entry`:
+                                // what it stands for escapes too.
+                                const constraint = part.getConstraint();
+
+                                if (constraint) {
+                                    escape(constraint);
+                                }
+
+                                continue;
+                            }
+
                             const symbol = part.getSymbol();
 
                             if (symbol && symbol.flags & ts.SymbolFlags.Class) {
@@ -1857,6 +1877,14 @@ export default function prefixPrivateMembers(
 
                             if (isTypeReference(part)) {
                                 checker.getTypeArguments(part).forEach(escape);
+                            }
+
+                            // `{ [key: string]: Entry }`, as from
+                            // `Object.fromEntries`: the values escape too.
+                            for (const info of checker.getIndexInfosOfType(
+                                part,
+                            )) {
+                                escape(info.type);
                             }
 
                             for (const property of checker.getPropertiesOfType(
@@ -2172,6 +2200,109 @@ export default function prefixPrivateMembers(
                         }
                     };
 
+                    const calls: (ts.CallExpression | ts.NewExpression)[] = [];
+
+                    // Whether a type is, or holds, a type parameter whose
+                    // values escape: `T`, `T[]`, `T | null`, `Box<T>`.
+                    const holdsEscapingTypeParameter = (
+                        type: ts.Type,
+                        depth = 0,
+                    ): boolean => {
+                        if (escapingTypeParameters.has(type)) {
+                            return true;
+                        }
+
+                        if (depth > 3) {
+                            return false;
+                        }
+
+                        if (type.isUnionOrIntersection()) {
+                            return type.types.some((part) =>
+                                holdsEscapingTypeParameter(part, depth + 1),
+                            );
+                        }
+
+                        return (
+                            isTypeReference(type) &&
+                            checker
+                                .getTypeArguments(type)
+                                .some((argument) =>
+                                    holdsEscapingTypeParameter(
+                                        argument,
+                                        depth + 1,
+                                    ),
+                                )
+                        );
+                    };
+
+                    // At a call, the instantiated signature no longer shows
+                    // the type parameters: the declared one does. Escaping
+                    // can spread from one generic function to the next, so
+                    // this repeats until nothing new escapes.
+                    const escapeGenericCalls = (): void => {
+                        let count = -1;
+
+                        while (count !== escapingTypeParameters.size) {
+                            count = escapingTypeParameters.size;
+
+                            for (const call of calls) {
+                                const declaration =
+                                    checker.getResolvedSignature(
+                                        call,
+                                    )?.declaration;
+
+                                // Not only generic functions: a method of a
+                                // generic class has its class's parameters.
+                                if (
+                                    declaration == null ||
+                                    ts.isJSDocSignature(declaration) ||
+                                    !isProjectDeclaration(declaration)
+                                ) {
+                                    continue;
+                                }
+
+                                const signature =
+                                    checker.getSignatureFromDeclaration(
+                                        declaration,
+                                    );
+
+                                if (!signature) {
+                                    continue;
+                                }
+
+                                signature.parameters.forEach(
+                                    (parameter, index) => {
+                                        const argument =
+                                            call.arguments?.[index];
+
+                                        if (
+                                            argument &&
+                                            holdsEscapingTypeParameter(
+                                                checker.getTypeOfSymbol(
+                                                    parameter,
+                                                ),
+                                            )
+                                        ) {
+                                            escape(
+                                                checker.getTypeAtLocation(
+                                                    argument,
+                                                ),
+                                            );
+                                        }
+                                    },
+                                );
+
+                                if (
+                                    holdsEscapingTypeParameter(
+                                        signature.getReturnType(),
+                                    )
+                                ) {
+                                    escape(checker.getTypeAtLocation(call));
+                                }
+                            }
+                        }
+                    };
+
                     const assignmentOperators = new Set([
                         ts.SyntaxKind.AmpersandAmpersandEqualsToken,
                         ts.SyntaxKind.BarBarEqualsToken,
@@ -2181,6 +2312,8 @@ export default function prefixPrivateMembers(
 
                     const visit = (node: ts.Node): void => {
                         if (isCallLike(node)) {
+                            calls.push(node);
+
                             for (const argument of node.arguments ?? []) {
                                 if (!ts.isSpreadElement(argument)) {
                                     linkContextual(argument);
@@ -2276,6 +2409,8 @@ export default function prefixPrivateMembers(
                             visit(file);
                         }
                     }
+
+                    escapeGenericCalls();
 
                     // Decide per group.
                     const candidates = new Set<string>();
