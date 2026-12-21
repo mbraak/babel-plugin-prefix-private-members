@@ -231,6 +231,72 @@ access, such as `key === "top"` for a `key: keyof HitArea` that is then used
 elsewhere. Code like that needs the type exported, or the name in
 `excludeMembers`.
 
+### Writing code that renames well
+
+What `entry` saves depends on how the library's own classes talk to each
+other. A helper class that takes a parameter object full of bound methods
+and closures keeps paying for them after minification: the `bind` calls, the
+closures and the object itself remain. Passing the class itself and its options
+object is smaller, and the plugin renames what the helper uses of them:
+
+```ts
+// keyHandler.ts: not exported from the entry module.
+// The helper says what it needs of the tree and of the options.
+export interface KeyHandlerTree {
+    focusNode(node: Node): void; //  ->  _focusNode
+    getSelectedNode(): Node | null; //  ->  getSelectedNode (public API)
+}
+
+export type KeyHandlerOptions = Pick<TreeOptions, "multiSelect">;
+
+export class KeyHandler {
+    private options: KeyHandlerOptions; //  ->  _options
+    private tree: KeyHandlerTree; //  ->  _tree
+
+    constructor(tree: KeyHandlerTree, options: KeyHandlerOptions) {
+        this.options = options;
+        this.tree = tree;
+    }
+}
+
+// index.ts: the entry module.
+export class Tree {
+    private keyHandler: KeyHandler;
+    private options: TreeOptions;
+
+    constructor(options: TreeOptions) {
+        this.options = options;
+        // Instead of new KeyHandler({ focusNode: this.focusNode.bind(this), ... })
+        this.keyHandler = new KeyHandler(this, options);
+    }
+
+    /** @hidden */
+    public focusNode(node: Node): void {} //  ->  _focusNode
+
+    public getSelectedNode(): Node | null {
+        return null;
+    }
+}
+```
+
+- The class passes `this`, typed as a small interface. The methods the helper
+  calls become public, and `@hidden` when they aren't part of the API, so
+  they are still renamed.
+- The helper reads the options from the shared options object when it needs
+  them, instead of copying them. The option names are public API anyway.
+  A value that the helper must track itself, such as whether it added an
+  event listener, stays a field of its own.
+- A class with a few values takes them as plain arguments instead of a
+  parameter object.
+
+Properties that only exist on an object literal without a declared type are
+never renamed, for example the object that a private method returns. Assign
+fields directly, or give the object an interface.
+
+On [tree-element](https://github.com/mbraak/tree-element), `entry` alone saved
+1.7% of the minified bundle. With its classes rewired this way, the total was
+7.4% minified and 9.5% gzipped.
+
 ## Prefixing the keys of object parameters
 
 A method that takes its arguments as one object, `render({ node, level })`,
