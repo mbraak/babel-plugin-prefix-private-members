@@ -2289,6 +2289,87 @@ describe("entry", () => {
         expect(code).toContain("kept._title");
     });
 
+    it("keeps the names of what a generic helper parses, passed with type arguments", () => {
+        const files = {
+            "json.ts": `
+                export const getJson = async <T,>(response: Response): Promise<T> =>
+                    (await response.json()) as T;
+            `,
+            "index.ts": `
+                import { getJson } from "./json";
+
+                interface Data {
+                    uploadId: string;
+                }
+
+                interface Kept {
+                    title: string;
+                }
+
+                const keep = <T,>(value: T): T => value;
+                const getLocal = <T,>(text: string): T => JSON.parse(text) as T;
+
+                export const run = async (url: string): Promise<string> => {
+                    const data = await fetch(url).then(getJson<Data>);
+                    const local = ["{}"].map(getLocal<Data>)[0];
+                    const kept = [{ title: "k" }].map(keep<Kept>)[0];
+
+                    return data.uploadId + local?.uploadId + kept?.title;
+                };
+            `,
+        };
+
+        const code = transformProject(files, "index.ts", entryOptions);
+
+        expect(code).toContain("data.uploadId");
+        expect(code).toContain("local?.uploadId");
+        // Passing through a generic that does not parse is no escape.
+        expect(code).toMatch(/\{\s*_title: "k"/);
+        expect(code).toContain("kept?._title");
+    });
+
+    it("keeps the members of a global augmentation, and what they reach", () => {
+        const files = {
+            "init.ts": `
+                interface Options {
+                    prefix?: string;
+                }
+
+                interface Internal {
+                    count: number;
+                }
+
+                const init = (form: HTMLElement, options: Options = {}): void => {
+                    const internal: Internal = { count: 1 };
+
+                    console.log(form, options.prefix, internal.count);
+                };
+
+                export default init;
+            `,
+            "index.ts": `
+                import init from "./init";
+
+                declare global {
+                    interface Window {
+                        initForm: typeof init;
+                    }
+                }
+
+                window.initForm = init;
+            `,
+        };
+
+        expect(transformProject(files, "index.ts", entryOptions)).toContain(
+            "window.initForm = init",
+        );
+
+        const code = transformProject(files, "init.ts", entryOptions);
+
+        expect(code).toContain("options.prefix");
+        expect(code).toContain("internal._count");
+    });
+
     it("links a class that passes itself as this to an interface", () => {
         const files = {
             "handler.ts": `

@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- Fix: with `entry`, what a project file adds to the globals
+  (`declare global { interface Window { init: typeof init } }`) or to a
+  package (`declare module "pkg"`) was renamed, so a script that exposes its
+  API as `window.init = init` broke. These declarations are now part of the
+  public API, along with the types they reach.
+- Fix: with `entry`, a generic function passed on with type arguments,
+  `.then(getJson<Data>)`, didn't let its escaping type parameter reach
+  `Data`, so the properties of parsed JSON were renamed.
+
 ## 0.4.1
 
 - Fix: with `entry`, a class that passes itself (`new Handler(this)`) to a

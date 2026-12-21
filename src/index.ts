@@ -1705,6 +1705,20 @@ export default function prefixPrivateMembers(
                         }
                     };
 
+                    const visitSymbol = (symbol: ts.Symbol): void => {
+                        if (symbol.flags & ts.SymbolFlags.Alias) {
+                            symbol = checker.getAliasedSymbol(symbol);
+                        }
+
+                        if (symbol.flags & ts.SymbolFlags.Type) {
+                            visitType(checker.getDeclaredTypeOfSymbol(symbol));
+                        }
+
+                        if (symbol.flags & ts.SymbolFlags.Value) {
+                            visitType(checker.getTypeOfSymbol(symbol));
+                        }
+                    };
+
                     for (const entry of entries) {
                         const entryFile = program.getSourceFile(entry);
                         const moduleSymbol =
@@ -1716,21 +1730,58 @@ export default function prefixPrivateMembers(
                             );
                         }
 
-                        for (let symbol of checker.getExportsOfModule(
-                            moduleSymbol,
-                        )) {
-                            if (symbol.flags & ts.SymbolFlags.Alias) {
-                                symbol = checker.getAliasedSymbol(symbol);
+                        checker
+                            .getExportsOfModule(moduleSymbol)
+                            .forEach(visitSymbol);
+                    }
+
+                    // What a project file adds to the globals, or to a
+                    // package, is used outside the project too:
+                    // `declare global { interface Window { init: ... } }`
+                    // with `window.init = init` is how a script exposes
+                    // its API, without exporting anything.
+                    for (const file of program.getSourceFiles()) {
+                        if (!isProjectFile(file) || file.isDeclarationFile) {
+                            continue;
+                        }
+
+                        for (const statement of file.statements) {
+                            if (
+                                !ts.isModuleDeclaration(statement) ||
+                                !(
+                                    statement.flags &
+                                        ts.NodeFlags.GlobalAugmentation ||
+                                    ts.isStringLiteral(statement.name)
+                                ) ||
+                                !statement.body ||
+                                !ts.isModuleBlock(statement.body)
+                            ) {
+                                continue;
                             }
 
-                            if (symbol.flags & ts.SymbolFlags.Type) {
-                                visitType(
-                                    checker.getDeclaredTypeOfSymbol(symbol),
-                                );
-                            }
+                            for (const declaration of statement.body
+                                .statements) {
+                                const names = ts.isVariableStatement(
+                                    declaration,
+                                )
+                                    ? declaration.declarationList.declarations.map(
+                                          (variable) => variable.name,
+                                      )
+                                    : [
+                                          ts.getNameOfDeclaration(
+                                              declaration as ts.DeclarationStatement,
+                                          ),
+                                      ];
 
-                            if (symbol.flags & ts.SymbolFlags.Value) {
-                                visitType(checker.getTypeOfSymbol(symbol));
+                                for (const name of names) {
+                                    const symbol =
+                                        name &&
+                                        checker.getSymbolAtLocation(name);
+
+                                    if (symbol) {
+                                        visitSymbol(symbol);
+                                    }
+                                }
                             }
                         }
                     }
@@ -2217,6 +2268,7 @@ export default function prefixPrivateMembers(
                     };
 
                     const calls: (ts.CallExpression | ts.NewExpression)[] = [];
+                    const instantiations: ts.ExpressionWithTypeArguments[] = [];
 
                     // Whether a type is, or holds, a type parameter whose
                     // values escape: `T`, `T[]`, `T | null`, `Box<T>`.
@@ -2315,6 +2367,74 @@ export default function prefixPrivateMembers(
                                 ) {
                                     escape(checker.getTypeAtLocation(call));
                                 }
+                            }
+
+                            // A generic function passed on with type
+                            // arguments, `then(getJson<Data>)`, is called
+                            // elsewhere: its instantiated signature says
+                            // what goes in and comes out.
+                            for (const instantiation of instantiations) {
+                                const declared = checker
+                                    .getTypeAtLocation(instantiation.expression)
+                                    .getCallSignatures();
+                                const instantiated = checker
+                                    .getTypeAtLocation(instantiation)
+                                    .getCallSignatures();
+
+                                declared.forEach((generic, index) => {
+                                    const { declaration } = generic;
+                                    const actual = instantiated[index];
+
+                                    if (
+                                        declaration == null ||
+                                        actual == null ||
+                                        ts.isJSDocSignature(declaration) ||
+                                        !isProjectDeclaration(declaration)
+                                    ) {
+                                        return;
+                                    }
+
+                                    const signature =
+                                        checker.getSignatureFromDeclaration(
+                                            declaration,
+                                        );
+
+                                    if (!signature) {
+                                        return;
+                                    }
+
+                                    signature.parameters.forEach(
+                                        (parameter, parameterIndex) => {
+                                            const actualParameter =
+                                                actual.parameters[
+                                                    parameterIndex
+                                                ];
+
+                                            if (
+                                                actualParameter &&
+                                                holdsEscapingTypeParameter(
+                                                    checker.getTypeOfSymbol(
+                                                        parameter,
+                                                    ),
+                                                )
+                                            ) {
+                                                escape(
+                                                    checker.getTypeOfSymbol(
+                                                        actualParameter,
+                                                    ),
+                                                );
+                                            }
+                                        },
+                                    );
+
+                                    if (
+                                        holdsEscapingTypeParameter(
+                                            signature.getReturnType(),
+                                        )
+                                    ) {
+                                        escape(actual.getReturnType());
+                                    }
+                                });
                             }
                         }
                     };
@@ -2415,6 +2535,11 @@ export default function prefixPrivateMembers(
                             linkClass(node);
                         } else if (ts.isInterfaceDeclaration(node)) {
                             linkInterface(node);
+                        } else if (
+                            ts.isExpressionWithTypeArguments(node) &&
+                            !ts.isHeritageClause(node.parent)
+                        ) {
+                            instantiations.push(node);
                         }
 
                         ts.forEachChild(node, visit);

@@ -159,9 +159,10 @@ not know (see below) need their class in `excludeClasses`, or their name in
 
 `prefixPublicMembers` needs a list of the classes that are the API, and
 leaves the properties of interfaces and object types alone. With `entry`, the
-plugin works out the API itself: what the entry module exports, and every
-type that those exports reach through their members, parameters and return
-types. Everything else is renamed: the public members of the classes the API
+plugin works out the API itself: what the entry module exports, what the
+project's files add to the globals (`declare global`) or to a package
+(`declare module "pkg"`), and every type that those reach through their
+members, parameters and return types. Everything else is renamed: the public members of the classes the API
 does not reach, and the properties of the interfaces and object types it does
 not reach, at their accesses, in object literals and in destructuring.
 
@@ -230,6 +231,25 @@ The plugin can't see a name written as a string that isn't an object
 access, such as `key === "top"` for a `key: keyof HitArea` that is then used
 elsewhere. Code like that needs the type exported, or the name in
 `excludeMembers`.
+
+Nor can it see data that leaves through the DOM. The `detail` of a
+`CustomEvent` is read by whatever listens to the event, but to the type
+checker it is just a `T` handed to a lib type:
+
+```ts
+interface UploadEventDetail {
+    fileName: string; //  ->  _fileName, which breaks the listeners
+}
+
+form.dispatchEvent(new CustomEvent("addUpload", { detail }));
+```
+
+If the event is public API, export the type of its detail from the entry
+module; a type-only export costs nothing in the bundle:
+
+```ts
+export type { UploadEventDetail } from "./events";
+```
 
 ### Writing code that renames well
 
