@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Fix: with `entry`, a class that passes itself (`new Handler(this)`) to a
+  parameter typed with an internal interface was not linked to that
+  interface, because `this` in a class is a type parameter. The interface's
+  properties were renamed on their own, also where the class keeps the name
+  as public API, so `this.tree.getTree()` became `this.tree._getTree()`. A
+  type parameter now flows as its constraint, and one without a constraint
+  keeps the names of what it reaches.
+
 ## 0.4.0
 
 - New option `entry`: the library's entry module(s). The plugin works out the

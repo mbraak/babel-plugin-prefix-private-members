@@ -1945,6 +1945,22 @@ export default function prefixPrivateMembers(
                         }
 
                         for (const sourcePart of flattenUnion(source)) {
+                            // `this` in a class is a type parameter, as is a
+                            // generic `T`: what flows is its constraint, the
+                            // class for `this`. Without one, the shape of the
+                            // value is unknown.
+                            if (sourcePart.flags & ts.TypeFlags.TypeParameter) {
+                                const constraint = sourcePart.getConstraint();
+
+                                if (constraint) {
+                                    link(constraint, target, depth + 1);
+                                } else {
+                                    escape(target);
+                                }
+
+                                continue;
+                            }
+
                             for (const targetPart of flattenUnion(target)) {
                                 linkParts(sourcePart, targetPart, depth);
                             }

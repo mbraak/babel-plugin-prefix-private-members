@@ -2289,6 +2289,74 @@ describe("entry", () => {
         expect(code).toContain("kept._title");
     });
 
+    it("links a class that passes itself as this to an interface", () => {
+        const files = {
+            "handler.ts": `
+                export interface HandlerTree {
+                    focus(): void;
+                    open(): void;
+                }
+
+                export class Handler {
+                    private tree: HandlerTree;
+
+                    constructor(tree: HandlerTree) {
+                        this.tree = tree;
+                    }
+
+                    public run(): void {
+                        this.tree.open();
+                        this.tree.focus();
+                    }
+                }
+            `,
+            "index.ts": `
+                import { Handler } from "./handler";
+
+                export class Tree {
+                    private handler = new Handler(this);
+
+                    public open(): void {}
+
+                    /** @hidden */
+                    public focus(): void {}
+                }
+            `,
+        };
+
+        const handler = transformProject(files, "handler.ts", entryOptions);
+
+        // open is public API of Tree, so the interface keeps it too.
+        expect(handler).toContain("this._tree.open();");
+        expect(handler).toContain("this._tree._focus();");
+
+        const tree = transformProject(files, "index.ts", entryOptions);
+
+        expect(tree).toContain("open() {}");
+        expect(tree).toContain("_focus() {}");
+    });
+
+    it("keeps an interface that a generic value without constraint reaches", () => {
+        const code = transformProject(
+            {
+                "index.ts": `
+                    interface Shape {
+                        size: number;
+                    }
+
+                    const read = (shape: Shape): number => shape.size;
+
+                    export const run = <T,>(value: T): number =>
+                        read(value as unknown as Shape) + read(value as Shape);
+                `,
+            },
+            "index.ts",
+            entryOptions,
+        );
+
+        expect(code).toContain("shape.size");
+    });
+
     it("keeps a class member that structurally implements a public interface", () => {
         const code = transformProject(
             {
