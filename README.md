@@ -232,6 +232,25 @@ access, such as `key === "top"` for a `key: keyof HitArea` that is then used
 elsewhere. Code like that needs the type exported, or the name in
 `excludeMembers`.
 
+Nor can it see data that leaves through the DOM. The `detail` of a
+`CustomEvent` is read by whatever listens to the event, but to the type
+checker it is just a `T` handed to a lib type:
+
+```ts
+interface UploadEventDetail {
+    fileName: string; //  ->  _fileName, which breaks the listeners
+}
+
+form.dispatchEvent(new CustomEvent("addUpload", { detail }));
+```
+
+If the event is public API, export the type of its detail from the entry
+module; a type-only export costs nothing in the bundle:
+
+```ts
+export type { UploadEventDetail } from "./events";
+```
+
 ### Writing code that renames well
 
 What `entry` saves depends on how the library's own classes talk to each
