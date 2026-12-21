@@ -54,14 +54,14 @@
         "typescript": ">=5.0.0"
     },
     "devDependencies": {
-        "@babel/core": "^8.0.0",
-        "@babel/preset-typescript": "^8.0.1",
+        "@babel/core": "^8.1.9",
+        "@babel/preset-typescript": "^8.1.8",
         "@eslint/js": "^10.0.1",
-        "@types/node": "^22.20.2",
-        "eslint": "^10.10.0",
-        "prettier": "^3.9.6",
+        "@types/node": "^26",
+        "eslint": "^10.17.0",
+        "prettier": "^3.10.3",
         "typescript": "^6.0.3",
-        "typescript-eslint": "^8.70.0",
-        "vitest": "^5.0.0"
+        "typescript-eslint": "^8.76.0",
+        "vitest": "^5.1.2"
     }
 }
