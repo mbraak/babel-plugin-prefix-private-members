@@ -1801,3 +1801,230 @@ describe("object patterns", () => {
         expect(code).toContain("...rest");
     });
 });
+
+describe("entry", () => {
+    const entryOptions: Options = { entry: "index.ts" };
+
+    it("renames the public members of classes the API does not reach", () => {
+        const code = transformProject(
+            {
+                "index.ts": `
+                    import { Renderer } from "./renderer";
+
+                    export class Tree {
+                        private renderer = new Renderer();
+
+                        public open(): void {
+                            this.renderer.render();
+                        }
+                    }
+                `,
+                "renderer.ts": `
+                    export class Renderer {
+                        public render(): void {}
+                    }
+                `,
+            },
+            "index.ts",
+            entryOptions,
+        );
+
+        expect(code).toContain("open()");
+        expect(code).toContain("this._renderer._render()");
+    });
+
+    it("renames the properties of internal interfaces everywhere", () => {
+        const files = {
+            "area.ts": `
+                interface Area {
+                    bottom: number;
+                    top: number;
+                }
+
+                export const getArea = (top: number): Area => ({
+                    bottom: top + 10,
+                    top,
+                });
+            `,
+            "index.ts": `
+                import { getArea } from "./area";
+
+                export const getHeight = (): number => {
+                    const area = getArea(10);
+                    const { top, bottom } = area;
+                    return area.bottom - top + bottom;
+                };
+            `,
+        };
+
+        expect(transformProject(files, "area.ts", entryOptions)).toMatch(
+            /_bottom: top \+ 10,\s*_top: top/,
+        );
+
+        const code = transformProject(files, "index.ts", entryOptions);
+
+        expect(code).toMatch(/_top: top,\s*_bottom: bottom\s*\} = area;/);
+        expect(code).toContain("area._bottom - top");
+    });
+
+    it("keeps the properties of exported types", () => {
+        const code = transformProject(
+            {
+                "index.ts": `
+                    export interface Options {
+                        animate: boolean;
+                    }
+
+                    interface State {
+                        animate: boolean;
+                    }
+
+                    export const create = (options: Options): boolean => {
+                        const state: State = { animate: false };
+                        return options.animate && state.animate;
+                    };
+                `,
+            },
+            "index.ts",
+            entryOptions,
+        );
+
+        expect(code).toContain("options.animate && state._animate");
+        expect(code).toContain("_animate: false");
+    });
+
+    it("renames an object literal that reaches an interface later", () => {
+        const code = transformProject(
+            {
+                "index.ts": `
+                    interface Point {
+                        x: number;
+                    }
+
+                    const read = (point: Point): number => point.x;
+
+                    export const run = (): number => {
+                        const point = { x: 1 };
+                        return read(point);
+                    };
+                `,
+            },
+            "index.ts",
+            entryOptions,
+        );
+
+        expect(code).toContain("point._x");
+        expect(code).toContain("_x: 1");
+    });
+
+    it("keeps an interface that a DOM object is assigned to", () => {
+        const code = transformProject(
+            {
+                "index.ts": `
+                    interface Box {
+                        height: number;
+                        top: number;
+                    }
+
+                    export const measure = (element: HTMLElement): number => {
+                        const box: Box = element.getBoundingClientRect();
+                        return box.top + box.height;
+                    };
+                `,
+            },
+            "index.ts",
+            entryOptions,
+        );
+
+        expect(code).toContain("box.top + box.height");
+    });
+
+    it("keeps the names of values that escape to unknown or an index", () => {
+        const code = transformProject(
+            {
+                "index.ts": `
+                    interface Saved {
+                        open: string[];
+                    }
+
+                    interface Flags {
+                        dirty: boolean;
+                    }
+
+                    interface Counts {
+                        total: number;
+                    }
+
+                    const store = (value: unknown): string =>
+                        JSON.stringify(value);
+
+                    export const save = (open: string[]): string => {
+                        const saved: Saved = { open };
+                        const flags: Flags = { dirty: true };
+                        const counts: Counts = { total: 1 };
+                        const key = "total" as keyof Counts;
+                        return store(saved) + Object.keys(flags) + counts[key];
+                    };
+                `,
+            },
+            "index.ts",
+            entryOptions,
+        );
+
+        expect(code).toContain("const saved = {\n    open\n  }");
+        expect(code).toContain("dirty: true");
+        expect(code).toContain("total: 1");
+    });
+
+    it("keeps the members of a class that the API exposes", () => {
+        const code = transformProject(
+            {
+                "index.ts": `
+                    import { Node } from "./node";
+
+                    export const getRoot = (): Node => new Node();
+                `,
+                "node.ts": `
+                    export class Node {
+                        public children: Node[] = [];
+                        private level = 0;
+
+                        public isRoot(): boolean {
+                            return this.level === 0;
+                        }
+                    }
+                `,
+            },
+            "node.ts",
+            entryOptions,
+        );
+
+        expect(code).toContain("children = []");
+        expect(code).toContain("isRoot()");
+        expect(code).toContain("this._level === 0");
+    });
+
+    it("keeps a class member that structurally implements a public interface", () => {
+        const code = transformProject(
+            {
+                "index.ts": `
+                    export interface Listener {
+                        handle(): void;
+                    }
+
+                    class Handler {
+                        public handle(): void {}
+                        public other(): void {}
+                    }
+
+                    export const getListener = (): Listener => new Handler();
+                `,
+            },
+            "index.ts",
+            entryOptions,
+        );
+
+        expect(code).toContain("handle() {}");
+        expect(code).toContain("_other() {}");
+    });
+});

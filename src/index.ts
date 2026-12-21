@@ -40,6 +40,17 @@ Options
                     accessors, statics) of every class that is not listed in
                     `excludeClasses`. The public members of an excluded class
                     are the public API.
+    entry           string or array: the library's entry module(s), relative
+                    to `root`. What they export, and every type their exports
+                    reach, is the public API; everything else is renamed: the
+                    public members of the other classes (as with
+                    `prefixPublicMembers`) and the properties of the other
+                    interfaces and object types, at their accesses, object
+                    literals and patterns. A property that a value flows
+                    into or out of shares the decision of the property on
+                    the other side; one that flows to `any`, `unknown`, an
+                    index signature, `obj[key]` or `in` keeps its name. See
+                    `buildAnalysis`.
     excludeClasses  array, default []: names of the classes whose public
                     members keep their names.
     excludeFunctions
@@ -98,6 +109,7 @@ import type {
     types as t,
 } from "@babel/core";
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import ts from "typescript";
@@ -107,6 +119,14 @@ export interface Options {
     accessibility?: string[];
     /** Import prefix -> directory, resolved against `root`. */
     aliases?: Record<string, string>;
+    /**
+     * The entry module(s) of a library, relative to `root`. What they export
+     * is the public API; everything else is renamed: the public members of
+     * the classes the API does not reach, and the properties of the
+     * interfaces and object types it does not reach. Implies
+     * `prefixPublicMembers`.
+     */
+    entry?: string | string[];
     /** Classes whose public members `prefixPublicMembers` leaves alone. */
     excludeClasses?: string[];
     /** Functions whose object parameter keys `prefixParameterKeys` leaves alone. */
@@ -172,9 +192,23 @@ const CONSTRUCTOR = "constructor";
 // mode picks up their changes.
 
 interface Project {
+    /** The result of the whole-program analysis that `entry` needs. */
+    analysis: null | { result: Analysis; signature: string };
     service: ts.LanguageService;
     /** The files handed to the plugin, as Babel gave them. */
     sources: Map<string, { text: string; version: number }>;
+}
+
+// What the `entry` option decides for the whole program, by declaration key
+// (see `getDeclarationKey`), so that it survives a new program with the same
+// sources.
+interface Analysis {
+    /** Per property declaration that takes part in a flow: renamed or not. */
+    decisions: Map<string, boolean>;
+    /** The classes that the public API reaches. */
+    publicClasses: Set<string>;
+    /** The property declarations that the public API reaches. */
+    publicProperties: Set<string>;
 }
 
 const projects = new Map<string, Project>();
@@ -269,6 +303,7 @@ const createCompilerOptions = (
 const createProject = (
     root: string,
     compilerOptions: ts.CompilerOptions,
+    entries: string[],
 ): Project => {
     const sources = new Map<string, { text: string; version: number }>();
 
@@ -279,7 +314,7 @@ const createProject = (
         getCurrentDirectory: () => root,
         getDefaultLibFileName: (options) => ts.getDefaultLibFilePath(options),
         getDirectories: (directory) => ts.sys.getDirectories(directory),
-        getScriptFileNames: () => [...sources.keys()],
+        getScriptFileNames: () => [...new Set([...entries, ...sources.keys()])],
         getScriptSnapshot: (file) => {
             const source = sources.get(file);
 
@@ -319,6 +354,7 @@ const createProject = (
     };
 
     return {
+        analysis: null,
         service: ts.createLanguageService(host, documentRegistry),
         sources,
     };
@@ -328,15 +364,22 @@ const getProject = (
     root: string,
     tsconfig: false | string | undefined,
     aliases: Record<string, string>,
+    entries: string[],
 ): Project => {
     const tsconfigPath = findTsconfig(root, tsconfig);
-    const key = JSON.stringify([root, tsconfigPath, Object.entries(aliases)]);
+    const key = JSON.stringify([
+        root,
+        tsconfigPath,
+        Object.entries(aliases),
+        entries,
+    ]);
     let project = projects.get(key);
 
     if (!project) {
         project = createProject(
             root,
             createCompilerOptions(root, tsconfigPath, aliases),
+            entries,
         );
         projects.set(key, project);
     }
@@ -368,6 +411,31 @@ const isFunctionLike = (node: ts.Node): node is FunctionLike =>
     ts.isFunctionDeclaration(node) ||
     ts.isArrowFunction(node) ||
     ts.isFunctionExpression(node);
+
+// A key for a declaration that is the same in every program built from the
+// same sources.
+const getDeclarationKey = (node: ts.Node): string =>
+    `${node.getSourceFile().fileName}:${node.pos}:${node.end}:${node.kind}`;
+
+const isPrivateOrProtected = (node: ts.Declaration): boolean => {
+    const memberAccessibility = getAccessibility(node);
+
+    return (
+        memberAccessibility === "private" ||
+        memberAccessibility === "protected" ||
+        ts.getNameOfDeclaration(node)?.kind === ts.SyntaxKind.PrivateIdentifier
+    );
+};
+
+const isTypeReference = (type: ts.Type): type is ts.TypeReference =>
+    (type.flags & ts.TypeFlags.Object) !== 0 &&
+    ((type as ts.ObjectType).objectFlags & ts.ObjectFlags.Reference) !== 0;
+
+const isObjectLike = (type: ts.Type): boolean =>
+    (type.flags & (ts.TypeFlags.Object | ts.TypeFlags.Intersection)) !== 0;
+
+const flattenUnion = (type: ts.Type): readonly ts.Type[] =>
+    type.isUnion() ? type.types : [type];
 
 const isCallLike = (
     node: ts.Node,
@@ -858,6 +926,15 @@ export default function prefixPrivateMembers(
     const excludeFunctions = new Set(options.excludeFunctions ?? []);
     const root = path.resolve(options.root ?? process.cwd());
     const aliases = options.aliases ?? {};
+    const entries = (
+        options.entry == null
+            ? []
+            : Array.isArray(options.entry)
+              ? options.entry
+              : [options.entry]
+    ).map((entry) => path.resolve(root, entry));
+    // With entries the public API is known, and everything else is renamed.
+    const entryMode = entries.length > 0;
 
     // A name that already starts with the prefix is left alone, so that the
     // plugin is idempotent.
@@ -868,9 +945,18 @@ export default function prefixPrivateMembers(
     // not for the excluded classes. An anonymous class cannot be excluded.
     const renamesPublicMembers = (
         classNode: ts.ClassLikeDeclaration,
-    ): boolean =>
-        prefixPublicMembers &&
-        (classNode.name == null || !excludeClasses.has(classNode.name.text));
+        analysis: Analysis | null,
+    ): boolean => {
+        if (classNode.name != null && excludeClasses.has(classNode.name.text)) {
+            return false;
+        }
+
+        if (analysis) {
+            return !analysis.publicClasses.has(getDeclarationKey(classNode));
+        }
+
+        return prefixPublicMembers;
+    };
 
     // Whether a member with this name and modifier is one to rename, going
     // by those alone. For the constructor this decides about the keys of its
@@ -955,7 +1041,12 @@ export default function prefixPrivateMembers(
                 const filename =
                     state.filename ??
                     path.join(root, "prefix-private-members.ts");
-                const project = getProject(root, options.tsconfig, aliases);
+                const project = getProject(
+                    root,
+                    options.tsconfig,
+                    aliases,
+                    entries,
+                );
                 const source = project.sources.get(filename);
                 const { code } = state.file;
 
@@ -977,6 +1068,8 @@ export default function prefixPrivateMembers(
 
                 const checker = program.getTypeChecker();
                 const index = indexNodes(sourceFile);
+                // Set before anything is decided, in entry mode.
+                let analysis: Analysis | null = null;
 
                 // The TypeScript node that a Babel node was parsed from.
                 const findTsNode = <T extends ts.Node>(
@@ -1255,14 +1348,19 @@ export default function prefixPrivateMembers(
                         return null;
                     }
 
-                    if (getImplementedNames(classNode).has(name)) {
+                    // In entry mode an implemented interface is linked to
+                    // the class instead, see `buildAnalysis`.
+                    if (
+                        !entryMode &&
+                        getImplementedNames(classNode).has(name)
+                    ) {
                         return false;
                     }
 
                     return isRenamedMember(
                         name,
                         getAccessibility(own),
-                        renamesPublicMembers(classNode),
+                        renamesPublicMembers(classNode, analysis),
                     );
                 };
 
@@ -1273,6 +1371,10 @@ export default function prefixPrivateMembers(
                 const decideDeclaration = (
                     declaration: ts.Declaration,
                 ): boolean => {
+                    if (analysis) {
+                        return decideInAnalysis(analysis, declaration);
+                    }
+
                     if (
                         isClassMemberDeclaration(declaration) &&
                         ts.isClassLike(declaration.parent)
@@ -1306,6 +1408,21 @@ export default function prefixPrivateMembers(
                     }
 
                     return false;
+                };
+
+                // Whether a member that a class declares itself is renamed.
+                const decideClassMember = (
+                    classNode: ts.ClassLikeDeclaration,
+                    name: string,
+                    isStatic: boolean,
+                ): boolean => {
+                    if (!analysis) {
+                        return decideMember(classNode, name, isStatic) ?? false;
+                    }
+
+                    const own = findOwnMember(classNode, name, isStatic);
+
+                    return own != null && decideInAnalysis(analysis, own);
                 };
 
                 // Whether the member that `object.x` refers to is renamed.
@@ -1370,6 +1487,847 @@ export default function prefixPrivateMembers(
                 };
 
                 // -------------------------------------------------------
+                // The public API and the flows of the whole program
+                //
+                // With `entry`, the properties of interfaces and object
+                // types are renamed too, and those have no class to decide
+                // for them: whatever is structurally assigned to an
+                // interface must use the interface's names. So the whole
+                // program is read once for the places where a value of one
+                // type flows into another (an assignment, an argument, a
+                // return, a cast, an override, an `implements`), and the
+                // properties with the same name on both sides are put in one
+                // group. A group is renamed when it has something to rename
+                // (a property of an internal interface, a member that a
+                // class renames) and nothing that has to keep its name: the
+                // public API, a class member that is kept, a declaration
+                // from a package or lib file, or a value that escapes to
+                // where the names are read at runtime (`any`, `unknown`,
+                // `object`, an index signature, `obj[key]`, `in`, `for in`).
+                // The properties of an object literal go with their group.
+
+                const KEPT = "\0kept";
+
+                type Classification = "candidate" | "kept" | "neutral";
+
+                const isProjectDeclaration = (node: ts.Node): boolean => {
+                    const file = node.getSourceFile();
+
+                    return isProjectFile(file) && !file.isDeclarationFile;
+                };
+
+                const hasProjectDeclaration = (symbol: ts.Symbol): boolean =>
+                    (symbol.declarations ?? []).some(isProjectDeclaration);
+
+                const isClassMember = (node: ts.Node): boolean =>
+                    (isClassMemberDeclaration(node) &&
+                        ts.isClassLike(node.parent)) ||
+                    (ts.isParameter(node) &&
+                        isTsParameterProperty(node) &&
+                        ts.isConstructorDeclaration(node.parent));
+
+                const getSignatureTypes = (
+                    signature: ts.Signature,
+                ): ts.Type[] => [
+                    ...signature.parameters.map((parameter) =>
+                        checker.getTypeOfSymbol(parameter),
+                    ),
+                    signature.getReturnType(),
+                ];
+
+                const findPublicApi = (
+                    publicClasses: Set<string>,
+                    publicProperties: Set<string>,
+                ): void => {
+                    const seen = new Set<ts.Type>();
+
+                    const visitType = (type: ts.Type): void => {
+                        if (seen.has(type)) {
+                            return;
+                        }
+
+                        seen.add(type);
+
+                        if (type.isUnionOrIntersection()) {
+                            type.types.forEach(visitType);
+                            return;
+                        }
+
+                        if (type.flags & ts.TypeFlags.TypeParameter) {
+                            const constraint = type.getConstraint();
+
+                            if (constraint) {
+                                visitType(constraint);
+                            }
+
+                            return;
+                        }
+
+                        if (!(type.flags & ts.TypeFlags.Object)) {
+                            return;
+                        }
+
+                        if (isTypeReference(type)) {
+                            checker.getTypeArguments(type).forEach(visitType);
+                        }
+
+                        for (const declaration of type.getSymbol()
+                            ?.declarations ?? []) {
+                            if (
+                                ts.isClassLike(declaration) &&
+                                isProjectDeclaration(declaration)
+                            ) {
+                                publicClasses.add(
+                                    getDeclarationKey(declaration),
+                                );
+                            }
+                        }
+
+                        if (type.isClassOrInterface()) {
+                            checker.getBaseTypes(type).forEach(visitType);
+
+                            // An implemented interface is how the class is
+                            // called too.
+                            for (const declaration of type.getSymbol()
+                                ?.declarations ?? []) {
+                                if (ts.isClassLike(declaration)) {
+                                    for (const implemented of getHeritageTypes(
+                                        declaration,
+                                        ts.SyntaxKind.ImplementsKeyword,
+                                    )) {
+                                        visitType(
+                                            checker.getTypeAtLocation(
+                                                implemented,
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+
+                        for (const property of checker.getPropertiesOfType(
+                            type,
+                        )) {
+                            const declarations = property.declarations ?? [];
+
+                            if (
+                                !declarations.some(isProjectDeclaration) ||
+                                declarations.some(isPrivateOrProtected)
+                            ) {
+                                continue;
+                            }
+
+                            for (const declaration of declarations) {
+                                publicProperties.add(
+                                    getDeclarationKey(declaration),
+                                );
+                            }
+
+                            visitType(checker.getTypeOfSymbol(property));
+                        }
+
+                        for (const signature of [
+                            ...type.getCallSignatures(),
+                            ...type.getConstructSignatures(),
+                        ]) {
+                            getSignatureTypes(signature).forEach(visitType);
+                        }
+
+                        for (const info of checker.getIndexInfosOfType(type)) {
+                            visitType(info.type);
+                        }
+                    };
+
+                    for (const entry of entries) {
+                        const entryFile = program.getSourceFile(entry);
+                        const moduleSymbol =
+                            entryFile && checker.getSymbolAtLocation(entryFile);
+
+                        if (!moduleSymbol) {
+                            throw new Error(
+                                `prefix-private-members: the entry ${entry} is not a module that TypeScript can load`,
+                            );
+                        }
+
+                        for (let symbol of checker.getExportsOfModule(
+                            moduleSymbol,
+                        )) {
+                            if (symbol.flags & ts.SymbolFlags.Alias) {
+                                symbol = checker.getAliasedSymbol(symbol);
+                            }
+
+                            if (symbol.flags & ts.SymbolFlags.Type) {
+                                visitType(
+                                    checker.getDeclaredTypeOfSymbol(symbol),
+                                );
+                            }
+
+                            if (symbol.flags & ts.SymbolFlags.Value) {
+                                visitType(checker.getTypeOfSymbol(symbol));
+                            }
+                        }
+                    }
+                };
+
+                const buildAnalysis = (): Analysis => {
+                    const result: Analysis = {
+                        decisions: new Map(),
+                        publicClasses: new Set(),
+                        publicProperties: new Set(),
+                    };
+
+                    findPublicApi(
+                        result.publicClasses,
+                        result.publicProperties,
+                    );
+                    // The class decisions below depend on the public classes.
+                    analysis = result;
+
+                    // Union-find over declaration keys.
+                    const parents = new Map<string, string>([[KEPT, KEPT]]);
+                    const nodes = new Map<string, ts.Node>();
+
+                    const find = (key: string): string => {
+                        let current = key;
+
+                        while (parents.get(current) !== current) {
+                            const parent = parents.get(current) ?? current;
+
+                            parents.set(current, parents.get(parent) ?? parent);
+                            current = parent;
+                        }
+
+                        return current;
+                    };
+
+                    const union = (a: string, b: string): void => {
+                        const rootA = find(a);
+                        const rootB = find(b);
+
+                        if (rootA !== rootB) {
+                            parents.set(rootA, rootB);
+                        }
+                    };
+
+                    const addNode = (node: ts.Node): string => {
+                        const key = getDeclarationKey(node);
+
+                        if (!parents.has(key)) {
+                            parents.set(key, key);
+                            nodes.set(key, node);
+                        }
+
+                        return key;
+                    };
+
+                    // One group for all declarations of a symbol: a getter
+                    // and its setter, the members of a union. A symbol
+                    // without declarations (a mapped type over string
+                    // literals) has names fixed at runtime.
+                    const addSymbol = (symbol: ts.Symbol): string => {
+                        const declarations = symbol.declarations ?? [];
+                        const [first, ...rest] = declarations;
+
+                        if (!first) {
+                            return KEPT;
+                        }
+
+                        const key = addNode(first);
+
+                        for (const declaration of rest) {
+                            union(key, addNode(declaration));
+                        }
+
+                        return key;
+                    };
+
+                    const escaped = new Set<ts.Type>();
+
+                    // A value whose names are read at runtime: the
+                    // properties of its type keep their names, deeply. The
+                    // members of a class are left to the class.
+                    const escape = (type: ts.Type): void => {
+                        if (escaped.has(type)) {
+                            return;
+                        }
+
+                        escaped.add(type);
+
+                        for (const part of flattenUnion(type)) {
+                            if (
+                                !isObjectLike(part) ||
+                                (part.getSymbol()?.flags ?? 0) &
+                                    ts.SymbolFlags.Class
+                            ) {
+                                continue;
+                            }
+
+                            if (isTypeReference(part)) {
+                                checker.getTypeArguments(part).forEach(escape);
+                            }
+
+                            for (const property of checker.getPropertiesOfType(
+                                part,
+                            )) {
+                                escapeProperty(property);
+                            }
+                        }
+                    };
+
+                    const escapeProperty = (property: ts.Symbol): void => {
+                        if (
+                            !hasProjectDeclaration(property) ||
+                            (property.declarations ?? []).some(isClassMember)
+                        ) {
+                            return;
+                        }
+
+                        union(addSymbol(property), KEPT);
+                        escape(checker.getTypeOfSymbol(property));
+                    };
+
+                    const linked = new Map<ts.Type, Set<ts.Type>>();
+
+                    // A value of type `source` flows into `target`.
+                    const link = (
+                        source: ts.Type,
+                        target: ts.Type,
+                        depth = 0,
+                    ): void => {
+                        if (source === target || depth > 10) {
+                            return;
+                        }
+
+                        let targets = linked.get(source);
+
+                        if (!targets) {
+                            targets = new Set();
+                            linked.set(source, targets);
+                        }
+
+                        if (targets.has(target)) {
+                            return;
+                        }
+
+                        targets.add(target);
+
+                        const untyped = ts.TypeFlags.Any | ts.TypeFlags.Unknown;
+
+                        if (target.flags & untyped) {
+                            escape(source);
+                            return;
+                        }
+
+                        if (source.flags & untyped) {
+                            escape(target);
+                            return;
+                        }
+
+                        for (const sourcePart of flattenUnion(source)) {
+                            for (const targetPart of flattenUnion(target)) {
+                                linkParts(sourcePart, targetPart, depth);
+                            }
+                        }
+                    };
+
+                    const linkParts = (
+                        source: ts.Type,
+                        target: ts.Type,
+                        depth: number,
+                    ): void => {
+                        if (source === target) {
+                            return;
+                        }
+
+                        if (
+                            target.flags &
+                            (ts.TypeFlags.TypeParameter |
+                                ts.TypeFlags.NonPrimitive)
+                        ) {
+                            escape(source);
+                            return;
+                        }
+
+                        if (!isObjectLike(source) || !isObjectLike(target)) {
+                            return;
+                        }
+
+                        const targetProperties =
+                            checker.getPropertiesOfType(target);
+                        const indexInfos = checker.getIndexInfosOfType(target);
+                        const callSignatures = target.getCallSignatures();
+
+                        if (
+                            targetProperties.length === 0 &&
+                            indexInfos.length === 0 &&
+                            callSignatures.length === 0 &&
+                            target.getConstructSignatures().length === 0
+                        ) {
+                            // `{}`: anything goes in, names unknown.
+                            escape(source);
+                            return;
+                        }
+
+                        if (indexInfos.length > 0) {
+                            for (const property of checker.getPropertiesOfType(
+                                source,
+                            )) {
+                                if (!target.getProperty(property.name)) {
+                                    escapeProperty(property);
+                                }
+                            }
+                        }
+
+                        for (const targetProperty of targetProperties) {
+                            const sourceProperty = checker.getPropertyOfType(
+                                source,
+                                targetProperty.name,
+                            );
+
+                            if (
+                                !sourceProperty ||
+                                (!hasProjectDeclaration(sourceProperty) &&
+                                    !hasProjectDeclaration(targetProperty))
+                            ) {
+                                continue;
+                            }
+
+                            union(
+                                addSymbol(sourceProperty),
+                                addSymbol(targetProperty),
+                            );
+                            link(
+                                checker.getTypeOfSymbol(sourceProperty),
+                                checker.getTypeOfSymbol(targetProperty),
+                                depth + 1,
+                            );
+                        }
+
+                        if (
+                            isTypeReference(source) &&
+                            isTypeReference(target) &&
+                            source.target === target.target
+                        ) {
+                            const sourceArguments =
+                                checker.getTypeArguments(source);
+
+                            checker
+                                .getTypeArguments(target)
+                                .forEach((argument, i) => {
+                                    const sourceArgument = sourceArguments[i];
+
+                                    if (sourceArgument) {
+                                        link(
+                                            sourceArgument,
+                                            argument,
+                                            depth + 1,
+                                        );
+                                    }
+                                });
+                        }
+
+                        const [sourceSignature] = source.getCallSignatures();
+                        const [targetSignature] = callSignatures;
+
+                        if (sourceSignature && targetSignature) {
+                            const sourceParameters = sourceSignature.parameters;
+
+                            targetSignature.parameters.forEach(
+                                (targetParameter, i) => {
+                                    const sourceParameter = sourceParameters[i];
+
+                                    if (sourceParameter) {
+                                        // A parameter flows the other way.
+                                        link(
+                                            checker.getTypeOfSymbol(
+                                                targetParameter,
+                                            ),
+                                            checker.getTypeOfSymbol(
+                                                sourceParameter,
+                                            ),
+                                            depth + 1,
+                                        );
+                                    }
+                                },
+                            );
+
+                            link(
+                                sourceSignature.getReturnType(),
+                                targetSignature.getReturnType(),
+                                depth + 1,
+                            );
+                        }
+                    };
+
+                    const linkContextual = (expression: ts.Expression) => {
+                        const contextual =
+                            checker.getContextualType(expression);
+
+                        if (contextual) {
+                            link(
+                                checker.getTypeAtLocation(expression),
+                                contextual,
+                            );
+                        }
+                    };
+
+                    // A member and the same member of a base class or an
+                    // implemented interface are one group.
+                    const linkClass = (
+                        classNode: ts.ClassLikeDeclaration,
+                    ): void => {
+                        const instanceType = getInstanceType(classNode);
+                        const implementedTypes = getHeritageTypes(
+                            classNode,
+                            ts.SyntaxKind.ImplementsKeyword,
+                        ).map((implemented) =>
+                            checker.getTypeAtLocation(implemented),
+                        );
+                        const constructorNode = classNode.members.find(
+                            ts.isConstructorDeclaration,
+                        );
+                        const members: ts.Declaration[] = [
+                            ...classNode.members.filter(
+                                isClassMemberDeclaration,
+                            ),
+                            ...(constructorNode?.parameters.filter(
+                                isTsParameterProperty,
+                            ) ?? []),
+                        ];
+
+                        for (const member of members) {
+                            const name = getTsName(member);
+                            const symbol =
+                                name == null
+                                    ? undefined
+                                    : checker.getSymbolAtLocation(
+                                          ts.getNameOfDeclaration(
+                                              member,
+                                          ) as ts.Node,
+                                      );
+
+                            if (name == null || !symbol) {
+                                continue;
+                            }
+
+                            const key = addSymbol(symbol);
+                            const isStatic = isTsStatic(member);
+                            const others: ts.Symbol[] = [];
+
+                            if (instanceType && !isStatic) {
+                                for (const base of checker.getBaseTypes(
+                                    instanceType,
+                                )) {
+                                    const property = base.getProperty(name);
+
+                                    if (property) {
+                                        others.push(property);
+                                    }
+                                }
+                            }
+
+                            if (!isStatic) {
+                                for (const implemented of implementedTypes) {
+                                    const property =
+                                        implemented.getProperty(name);
+
+                                    if (property) {
+                                        others.push(property);
+                                    }
+                                }
+                            }
+
+                            for (const other of others) {
+                                union(key, addSymbol(other));
+                                link(
+                                    checker.getTypeOfSymbol(symbol),
+                                    checker.getTypeOfSymbol(other),
+                                );
+                            }
+                        }
+                    };
+
+                    const linkInterface = (
+                        node: ts.InterfaceDeclaration,
+                    ): void => {
+                        const type = checker.getTypeAtLocation(node);
+
+                        if (!type.isClassOrInterface()) {
+                            return;
+                        }
+
+                        for (const member of node.members) {
+                            const name = getTsName(member);
+
+                            if (name == null) {
+                                continue;
+                            }
+
+                            const own = type.getProperty(name);
+
+                            for (const base of checker.getBaseTypes(type)) {
+                                const property = base.getProperty(name);
+
+                                if (own && property && own !== property) {
+                                    union(addSymbol(own), addSymbol(property));
+                                    link(
+                                        checker.getTypeOfSymbol(own),
+                                        checker.getTypeOfSymbol(property),
+                                    );
+                                }
+                            }
+                        }
+                    };
+
+                    const assignmentOperators = new Set([
+                        ts.SyntaxKind.AmpersandAmpersandEqualsToken,
+                        ts.SyntaxKind.BarBarEqualsToken,
+                        ts.SyntaxKind.EqualsToken,
+                        ts.SyntaxKind.QuestionQuestionEqualsToken,
+                    ]);
+
+                    const visit = (node: ts.Node): void => {
+                        if (isCallLike(node)) {
+                            for (const argument of node.arguments ?? []) {
+                                if (!ts.isSpreadElement(argument)) {
+                                    linkContextual(argument);
+                                }
+                            }
+                        } else if (
+                            (ts.isVariableDeclaration(node) ||
+                                ts.isPropertyDeclaration(node) ||
+                                ts.isParameter(node)) &&
+                            node.initializer
+                        ) {
+                            // Without a type, the only context is what a
+                            // binding pattern implies, whose keys follow the
+                            // initializer anyway.
+                            if (node.type) {
+                                linkContextual(node.initializer);
+                            }
+                        } else if (ts.isBinaryExpression(node)) {
+                            const operator = node.operatorToken.kind;
+
+                            if (assignmentOperators.has(operator)) {
+                                link(
+                                    checker.getTypeAtLocation(node.right),
+                                    checker.getTypeAtLocation(node.left),
+                                );
+                            } else if (operator === ts.SyntaxKind.InKeyword) {
+                                escape(checker.getTypeAtLocation(node.right));
+                            }
+                        } else if (
+                            ts.isReturnStatement(node) &&
+                            node.expression
+                        ) {
+                            linkContextual(node.expression);
+                        } else if (
+                            ts.isArrowFunction(node) &&
+                            !ts.isBlock(node.body)
+                        ) {
+                            linkContextual(node.body);
+                        } else if (
+                            ts.isAsExpression(node) ||
+                            ts.isTypeAssertionExpression(node) ||
+                            ts.isSatisfiesExpression(node)
+                        ) {
+                            if (!ts.isConstTypeReference(node.type)) {
+                                link(
+                                    checker.getTypeAtLocation(node.expression),
+                                    checker.getTypeFromTypeNode(node.type),
+                                );
+                            }
+                        } else if (ts.isElementAccessExpression(node)) {
+                            const argumentType = checker.getTypeAtLocation(
+                                node.argumentExpression,
+                            );
+
+                            if (
+                                !(argumentType.flags & ts.TypeFlags.NumberLike)
+                            ) {
+                                escape(
+                                    checker.getTypeAtLocation(node.expression),
+                                );
+                            }
+                        } else if (ts.isForInStatement(node)) {
+                            escape(checker.getTypeAtLocation(node.expression));
+                        } else if (ts.isPropertyAccessExpression(node)) {
+                            const symbol = checker.getSymbolAtLocation(
+                                node.name,
+                            );
+
+                            if (symbol) {
+                                addSymbol(symbol);
+                            }
+                        } else if (ts.isObjectBindingPattern(node)) {
+                            const type = checker.getTypeAtLocation(node);
+
+                            for (const name of getTsPatternKeys(node)) {
+                                const property = type.getProperty(name);
+
+                                if (property) {
+                                    addSymbol(property);
+                                }
+                            }
+                        } else if (ts.isClassLike(node)) {
+                            linkClass(node);
+                        } else if (ts.isInterfaceDeclaration(node)) {
+                            linkInterface(node);
+                        }
+
+                        ts.forEachChild(node, visit);
+                    };
+
+                    for (const file of program.getSourceFiles()) {
+                        if (isProjectFile(file) && !file.isDeclarationFile) {
+                            visit(file);
+                        }
+                    }
+
+                    // Decide per group.
+                    const candidates = new Set<string>();
+                    const kept = new Set<string>([find(KEPT)]);
+
+                    for (const [key, node] of nodes) {
+                        const classification = classify(result, node, key);
+                        const root = find(key);
+
+                        if (classification === "candidate") {
+                            candidates.add(root);
+                        } else if (classification === "kept") {
+                            kept.add(root);
+                        }
+                    }
+
+                    for (const key of nodes.keys()) {
+                        const root = find(key);
+
+                        result.decisions.set(
+                            key,
+                            candidates.has(root) && !kept.has(root),
+                        );
+                    }
+
+                    return result;
+                };
+
+                // What a property declaration brings to its group.
+                const classify = (
+                    result: Analysis,
+                    node: ts.Node,
+                    key: string,
+                ): Classification => {
+                    if (result.publicProperties.has(key)) {
+                        return "kept";
+                    }
+
+                    if (!isProjectDeclaration(node)) {
+                        return "kept";
+                    }
+
+                    const name = getTsName(node);
+
+                    if (name == null) {
+                        return "kept";
+                    }
+
+                    if (getNewName(name) == null) {
+                        // Already prefixed: renamed by hand everywhere.
+                        return "neutral";
+                    }
+
+                    if (
+                        PROTOCOL_MEMBERS.has(name) ||
+                        excludeMembers.has(name)
+                    ) {
+                        return "kept";
+                    }
+
+                    if (
+                        isClassMemberDeclaration(node) &&
+                        ts.isClassLike(node.parent)
+                    ) {
+                        return decideMember(node.parent, name, isTsStatic(node))
+                            ? "candidate"
+                            : "kept";
+                    }
+
+                    if (
+                        ts.isParameter(node) &&
+                        isTsParameterProperty(node) &&
+                        ts.isConstructorDeclaration(node.parent) &&
+                        ts.isClassLike(node.parent.parent)
+                    ) {
+                        return decideMember(node.parent.parent, name, false)
+                            ? "candidate"
+                            : "kept";
+                    }
+
+                    if (
+                        (ts.isPropertySignature(node) ||
+                            ts.isMethodSignature(node)) &&
+                        (ts.isInterfaceDeclaration(node.parent) ||
+                            ts.isTypeLiteralNode(node.parent))
+                    ) {
+                        return "candidate";
+                    }
+
+                    // The keys of an object literal or binding pattern
+                    // follow their group.
+                    if (
+                        ts.isObjectLiteralExpression(node.parent) ||
+                        ts.isBindingElement(node)
+                    ) {
+                        return "neutral";
+                    }
+
+                    return "kept";
+                };
+
+                // The decision about a declaration in entry mode. One that
+                // never took part in a flow decides alone.
+                const decideInAnalysis = (
+                    result: Analysis,
+                    declaration: ts.Node,
+                ): boolean => {
+                    const key = getDeclarationKey(declaration);
+                    const decision = result.decisions.get(key);
+
+                    if (decision != null) {
+                        return decision;
+                    }
+
+                    return classify(result, declaration, key) === "candidate";
+                };
+
+                // The analysis is kept per project as long as no project
+                // file changes.
+                const getAnalysis = (): Analysis => {
+                    const hash = crypto.createHash("sha1");
+
+                    for (const file of program.getSourceFiles()) {
+                        if (isProjectFile(file)) {
+                            hash.update(file.fileName);
+                            hash.update("\0");
+                            hash.update(file.text);
+                            hash.update("\0");
+                        }
+                    }
+
+                    const signature = hash.digest("hex");
+
+                    if (project.analysis?.signature === signature) {
+                        return project.analysis.result;
+                    }
+
+                    const result = buildAnalysis();
+
+                    project.analysis = { result, signature };
+
+                    return result;
+                };
+
+                // -------------------------------------------------------
                 // Deciding about the keys of object parameters
 
                 interface KeysDecision {
@@ -1393,7 +2351,7 @@ export default function prefixPrivateMembers(
                     isRenamedMember(
                         CONSTRUCTOR,
                         getAccessibility(constructor),
-                        renamesPublicMembers(constructor.parent),
+                        renamesPublicMembers(constructor.parent, analysis),
                     );
 
                 const functionDecisions = new Map<FunctionLike, KeysDecision>();
@@ -1471,12 +2429,11 @@ export default function prefixPrivateMembers(
                             parameterKeys: getTsParameterKeys(declaration),
                             renamed:
                                 name != null &&
-                                (decideMember(
+                                decideClassMember(
                                     declaration.parent,
                                     name,
                                     isTsStatic(declaration),
-                                ) ??
-                                    false),
+                                ),
                         };
                     }
 
@@ -1568,7 +2525,9 @@ export default function prefixPrivateMembers(
                             continue;
                         }
 
-                        if (!decideMember(classNode, name, member.static)) {
+                        if (
+                            !decideClassMember(classNode, name, member.static)
+                        ) {
                             continue;
                         }
 
@@ -1604,7 +2563,7 @@ export default function prefixPrivateMembers(
                         if (
                             name != null &&
                             newName != null &&
-                            decideMember(classNode, name, false)
+                            decideClassMember(classNode, name, false)
                         ) {
                             rewrites.push(() => {
                                 renameParameter(
@@ -1622,7 +2581,7 @@ export default function prefixPrivateMembers(
                         isRenamedMember(
                             CONSTRUCTOR,
                             member.accessibility ?? null,
-                            renamesPublicMembers(classNode),
+                            renamesPublicMembers(classNode, analysis),
                         )
                     ) {
                         rewrites.push(() => {
@@ -1734,6 +2693,43 @@ export default function prefixPrivateMembers(
                     }
                 };
 
+                // The keys of an object literal, in entry mode: each goes
+                // with the group of its property.
+                const planObject = (object: t.ObjectExpression): void => {
+                    const keys: string[] = [];
+
+                    for (const property of object.properties) {
+                        if (
+                            (property.type !== "ObjectProperty" &&
+                                property.type !== "ObjectMethod") ||
+                            property.computed
+                        ) {
+                            continue;
+                        }
+
+                        const name = getName(property.key);
+                        const nameNode = findTsName(property.key);
+                        const declaration = nameNode?.parent;
+
+                        if (
+                            name != null &&
+                            getNewName(name) != null &&
+                            declaration != null &&
+                            ts.isObjectLiteralElementLike(declaration) &&
+                            declaration.name === nameNode &&
+                            decideDeclaration(declaration)
+                        ) {
+                            keys.push(name);
+                        }
+                    }
+
+                    if (keys.length > 0) {
+                        rewrites.push(() => {
+                            renameObjectKeys(object, keys);
+                        });
+                    }
+                };
+
                 const planCall = (
                     path: NodePath<
                         | t.CallExpression
@@ -1777,6 +2773,10 @@ export default function prefixPrivateMembers(
                     });
                 };
 
+                if (entryMode) {
+                    analysis = getAnalysis();
+                }
+
                 programPath.traverse({
                     Class: planClass,
                     "FunctionDeclaration|VariableDeclarator"(path) {
@@ -1790,6 +2790,11 @@ export default function prefixPrivateMembers(
                     },
                     "MemberExpression|OptionalMemberExpression"(path) {
                         planMember(path);
+                    },
+                    ObjectExpression(path) {
+                        if (analysis) {
+                            planObject(path.node);
+                        }
                     },
                     ObjectPattern(path) {
                         planPattern(path.node);

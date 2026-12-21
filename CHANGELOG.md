@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- New option `entry`: the library's entry module(s). The plugin works out the
+  public API from what they export and renames everything else: the public
+  members of the classes the API doesn't reach (no `excludeClasses` list
+  needed), and the properties of internal interfaces and object types, at
+  their accesses, object literals and destructuring patterns. A property
+  keeps its name when a value flows between it and something that must keep
+  its name: the public API, a lib or package type, or `any`, `unknown`, an
+  index signature, `obj[key]`, `in` or `for ... in`.
+
 ## 0.3.1
 
 - Fix: the members of a class declared in a package (a `.d.ts` in
