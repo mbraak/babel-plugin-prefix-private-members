@@ -539,6 +539,19 @@ const getTsParameterKeys = (
     return keys.some((parameterKeys) => parameterKeys != null) ? keys : null;
 };
 
+// The same, without the parameters that have a type annotation: in entry mode
+// the analysis renames the keys of those by their type, at the pattern and at
+// every object that reaches it, literal or not.
+const getUntypedParameterKeys = (
+    declaration: ts.SignatureDeclaration,
+): (null | string[])[] | null => {
+    const keys = getTsParameterKeys(declaration)?.map((parameterKeys, index) =>
+        declaration.parameters[index]?.type == null ? parameterKeys : null,
+    );
+
+    return keys?.some((parameterKeys) => parameterKeys != null) ? keys : null;
+};
+
 // A function with a name to call it by: a declaration, or the initializer of
 // a variable.
 const getFunctionName = (fn: FunctionLike): null | string => {
@@ -770,6 +783,13 @@ const getObjectPattern = (parameter: t.Node): null | t.ObjectPattern => {
     return null;
 };
 
+// Whether a parameter carries a type annotation: `{ node }: Params`.
+const isTypedParameter = (parameter: t.Node): boolean => {
+    const pattern = getObjectPattern(parameter);
+
+    return pattern?.typeAnnotation != null;
+};
+
 // The keys of an object pattern or literal that can be renamed: not computed,
 // not a spread or rest element.
 const getObjectKeys = (
@@ -910,7 +930,13 @@ const indexNodes = (sourceFile: ts.SourceFile): NodeIndex => {
     const visit = (node: ts.Node): void => {
         add(index.byEnd, node.end, node);
 
-        if (ts.isIdentifier(node) || ts.isStringLiteral(node)) {
+        // A binding pattern too: Babel's pattern of a typed parameter
+        // stretches over the type annotation, so its end does not match.
+        if (
+            ts.isIdentifier(node) ||
+            ts.isStringLiteral(node) ||
+            ts.isObjectBindingPattern(node)
+        ) {
             add(index.byStart, node.getStart(sourceFile), node);
         }
 
@@ -1042,7 +1068,9 @@ export default function prefixPrivateMembers(
         for (const parameter of member.params) {
             const pattern = getObjectPattern(parameter);
 
-            if (pattern) {
+            // In entry mode a typed pattern goes by its type, see
+            // `planPattern`.
+            if (pattern && !(entryMode && isTypedParameter(parameter))) {
                 renameObjectKeys(pattern, getObjectKeys(pattern));
             }
         }
@@ -2419,6 +2447,13 @@ export default function prefixPrivateMembers(
                         renamesPublicMembers(constructor.parent, analysis),
                     );
 
+                const getParameterKeys = (
+                    declaration: ts.SignatureDeclaration,
+                ): (null | string[])[] | null =>
+                    entryMode
+                        ? getUntypedParameterKeys(declaration)
+                        : getTsParameterKeys(declaration);
+
                 const functionDecisions = new Map<FunctionLike, KeysDecision>();
 
                 // The decision about a function, in whatever file it lives.
@@ -2436,7 +2471,7 @@ export default function prefixPrivateMembers(
                 const decideFunctionUncached = (
                     fn: FunctionLike,
                 ): KeysDecision => {
-                    const parameterKeys = getTsParameterKeys(fn);
+                    const parameterKeys = getParameterKeys(fn);
                     const name = getFunctionName(fn);
 
                     const file = fn.getSourceFile();
@@ -2479,7 +2514,7 @@ export default function prefixPrivateMembers(
 
                     if (ts.isConstructorDeclaration(declaration)) {
                         return {
-                            parameterKeys: getTsParameterKeys(declaration),
+                            parameterKeys: getParameterKeys(declaration),
                             renamed: decideConstructorKeys(declaration),
                         };
                     }
@@ -2491,7 +2526,7 @@ export default function prefixPrivateMembers(
                         const name = getTsName(declaration);
 
                         return {
-                            parameterKeys: getTsParameterKeys(declaration),
+                            parameterKeys: getParameterKeys(declaration),
                             renamed:
                                 name != null &&
                                 decideClassMember(
@@ -2693,10 +2728,13 @@ export default function prefixPrivateMembers(
                 const getPatternObjectType = (
                     pattern: t.ObjectPattern,
                 ): ts.Type | null => {
-                    const bindingPattern = findTsNode(
-                        pattern,
-                        ts.isObjectBindingPattern,
-                    );
+                    const bindingPattern =
+                        findTsNode(pattern, ts.isObjectBindingPattern) ??
+                        (pattern.start == null
+                            ? undefined
+                            : index.byStart
+                                  .get(pattern.start)
+                                  ?.find(ts.isObjectBindingPattern));
 
                     if (bindingPattern) {
                         return checker.getTypeAtLocation(bindingPattern);
