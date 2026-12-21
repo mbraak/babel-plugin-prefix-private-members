@@ -95,6 +95,7 @@ is safe to run over source that is already prefixed by hand.
 | `root`                | `process.cwd()`            | Where the `tsconfig.json` search starts, and what `aliases` are resolved against.                    |
 | `tsconfig`            | nearest `tsconfig.json`    | The tsconfig to take the compiler options from, relative to `root`. `false` for built-in defaults.   |
 | `aliases`             | `{}`                       | Import prefix to directory, added to the `paths` of the compiler options: `{ "app/": "./src/" }`.    |
+| `entry`               | none                       | The library's entry module(s), relative to `root`: rename everything its exports do not reach.       |
 | `prefixPublicMembers` | `false`                    | Also rename the public members of every class not in `excludeClasses`, see below.                    |
 | `excludeClasses`      | `[]`                       | Classes whose public members keep their names.                                                       |
 | `excludeMembers`      | `[]`                       | Member names that are never renamed, in any class.                                                   |
@@ -152,6 +153,59 @@ A method that implements a member of an interface named in the class's
 `implements` clause keeps its name too: an object typed with the interface is
 how it is called. Methods called through an object whose type the checker does
 not know (see below) need their class in `excludeClasses`, or their name in
+`excludeMembers`.
+
+## Renaming everything but the public API
+
+`prefixPublicMembers` needs a list of the classes that are the API, and
+leaves the properties of interfaces and object types alone. With `entry`, the
+plugin works out the API itself: what the entry module exports, and every
+type that those exports reach through their members, parameters and return
+types. Everything else is renamed: the public members of the classes the API
+does not reach, and the properties of the interfaces and object types it does
+not reach, at their accesses, in object literals and in destructuring.
+
+```json
+{
+    "plugins": [["prefix-private-members", { "entry": "src/index.ts" }]]
+}
+```
+
+```ts
+// src/index.ts
+export interface Options {
+    animate: boolean; //  ->  animate (exported)
+}
+
+interface HitArea {
+    top: number; //  ->  _top
+    node: Node; //  ->  _node
+}
+
+const area: HitArea = { top: 0, node }; //  ->  { _top: 0, _node: node }
+```
+
+`entry` implies `prefixPublicMembers`; `excludeClasses` and `excludeMembers`
+still apply on top of it.
+
+TypeScript types are structural, so an object can reach an interface without
+being written as one: an object literal stored in a variable first, a class
+instance, a `DOMRect` assigned to a `{ top, left }` interface. The plugin
+therefore reads the whole program for every place where a value flows from one
+type into another (an assignment, an argument, a return value, a callback, a
+cast, an override, an `implements` clause), and gives the properties of the
+same name on both sides the same decision. A property keeps its name when
+anything it is linked to has to: the public API, a member that its class
+keeps, a type from a package or a lib file, or a value whose names are read
+at runtime. That last one covers a value that is passed or assigned to `any`,
+`unknown`, `object`, `{}` or a type with an index signature
+(`JSON.stringify(state)`, `Object.keys(flags)`,
+`Record<string, unknown>`), a value read with `obj[key]`, one checked with
+`"key" in obj`, and one iterated with `for ... in`.
+
+The plugin can't see a name written as a string that isn't an object
+access, such as `key === "top"` for a `key: keyof HitArea` that is then used
+elsewhere. Code like that needs the type exported, or the name in
 `excludeMembers`.
 
 ## Prefixing the keys of object parameters
