@@ -284,6 +284,13 @@ an object without destructuring (`params: Params` with `params.node`) is not
 followed. Which method, constructor or function a call reaches is what the
 type checker resolves it to.
 
+With `entry`, a parameter with a type annotation (`{ node }: Params`) is left
+to the type analysis instead: its keys are renamed when the properties of its
+type are, at the pattern, at object literals, and through any object of that
+type, a variable or another parameter included. So a typed parameter object can
+be passed on as a whole, `super(params)` included, and only untyped patterns
+still need a literal at the call.
+
 ## How references are found
 
 The plugin runs the TypeScript type checker over the file and the files it

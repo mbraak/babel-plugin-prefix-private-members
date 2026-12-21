@@ -13,6 +13,10 @@
 - With `entry`, a public member tagged `@hidden` or `@internal` is renamed
   like a member of an internal class. A hidden field stays when instances of
   its class are enumerated, where its name is visible.
+- With `entry`, the keys of a typed object parameter (`{ node }: Params`)
+  follow the type analysis instead of `prefixParameterKeys`, so the object no
+  longer has to be a literal at the call: `super(params)` and passing on a
+  typed variable work.
 
 ## 0.3.1
 

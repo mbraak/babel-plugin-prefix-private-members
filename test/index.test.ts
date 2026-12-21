@@ -2080,6 +2080,62 @@ describe("entry", () => {
         expect(code).toContain("_addToIndex(id) {");
     });
 
+    it("passes a typed parameter object on to super", () => {
+        const files = {
+            "element.ts": `
+                export interface ElementParams {
+                    level: number;
+                    name: string;
+                }
+
+                export class Element {
+                    private name: string;
+
+                    constructor({ level, name }: ElementParams) {
+                        this.name = name + level;
+                    }
+                }
+            `,
+            "folder.ts": `
+                import { Element, ElementParams } from "./element";
+
+                interface FolderParams extends ElementParams {
+                    open: boolean;
+                }
+
+                export class Folder extends Element {
+                    private open: boolean;
+
+                    constructor(params: FolderParams) {
+                        super(params);
+                        this.open = params.open;
+                    }
+                }
+            `,
+            "index.ts": `
+                import { Folder } from "./folder";
+
+                export const create = (): object => {
+                    const params = { level: 1, name: "a", open: true };
+                    return new Folder(params);
+                };
+            `,
+        };
+        const options: Options = { ...entryOptions, prefixParameterKeys: true };
+
+        expect(transformProject(files, "element.ts", options)).toMatch(
+            /constructor\(\{\s*_level: level,\s*_name: name\s*\}\)/,
+        );
+
+        const folder = transformProject(files, "folder.ts", options);
+
+        expect(folder).toContain("super(params);");
+        expect(folder).toContain("this._open = params._open;");
+        expect(transformProject(files, "index.ts", options)).toMatch(
+            /_level: 1,\s*_name: "a",\s*_open: true/,
+        );
+    });
+
     it("keeps a class member that structurally implements a public interface", () => {
         const code = transformProject(
             {
