@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.1
 
 - Fix: with `entry`, a class that passes itself (`new Handler(this)`) to a
   parameter typed with an internal interface was not linked to that
