@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0
 
 - New option `entry`: the library's entry module(s). The plugin works out the
   public API from what they export and renames everything else: the public
