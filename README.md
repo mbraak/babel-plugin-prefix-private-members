@@ -159,9 +159,10 @@ not know (see below) need their class in `excludeClasses`, or their name in
 
 `prefixPublicMembers` needs a list of the classes that are the API, and
 leaves the properties of interfaces and object types alone. With `entry`, the
-plugin works out the API itself: what the entry module exports, and every
-type that those exports reach through their members, parameters and return
-types. Everything else is renamed: the public members of the classes the API
+plugin works out the API itself: what the entry module exports, what the
+project's files add to the globals (`declare global`) or to a package
+(`declare module "pkg"`), and every type that those reach through their
+members, parameters and return types. Everything else is renamed: the public members of the classes the API
 does not reach, and the properties of the interfaces and object types it does
 not reach, at their accesses, in object literals and in destructuring.
 
