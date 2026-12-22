@@ -221,7 +221,8 @@ at runtime. That last one covers a value that is passed or assigned to `any`,
 `unknown`, `object`, `{}` or a type with an index signature
 (`JSON.stringify(state)`, `Object.keys(flags)`,
 `Record<string, unknown>`), a value read with `obj[key]`, one checked with
-`"key" in obj`, and one iterated with `for ... in`. An escape reaches the
+`key in obj`, and one iterated with `for ... in`. When the key is a literal,
+`"kind" in obj`, only the property of that name is kept. An escape reaches the
 values inside: the elements of an array, `Map`, `Set` or `Promise`, and the
 values of an index signature (`JSON.stringify(Object.fromEntries(map))`). It
 also goes through generics: when a generic function or class lets its `T`

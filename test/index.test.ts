@@ -2745,4 +2745,106 @@ describe("entry", () => {
         expect(code).toContain("handle() {}");
         expect(code).toContain("_other() {}");
     });
+
+    describe("the in operator", () => {
+        const transformIn = (check: string): string =>
+            transformProject(
+                {
+                    "index.ts": `
+                        interface Detail {
+                            code: number;
+                        }
+
+                        interface Circle {
+                            detail: Detail;
+                            radius: number;
+                        }
+
+                        interface Square {
+                            side: number;
+                        }
+
+                        const circle: Circle = { detail: { code: 1 }, radius: 2 };
+                        const square: Square = { side: 3 };
+
+                        const has = <T extends object>(value: T): boolean =>
+                            "radius" in value;
+
+                        ${check}
+                    `,
+                },
+                "index.ts",
+                entryOptions,
+            );
+
+        it("keeps only the name of a literal key", () => {
+            const code = transformIn(`
+                const getSize = (shape: Circle | Square): number =>
+                    "radius" in shape ? shape.radius : shape.side;
+
+                export const size = getSize(circle) + getSize(square);
+            `);
+
+            expect(code).toContain('"radius" in shape');
+            expect(code).toMatch(/\sradius: 2/);
+            expect(code).toContain("shape.radius : shape._side");
+            expect(code).toContain("_side: 3");
+            expect(code).toContain("_detail: {");
+            expect(code).toContain("_code: 1");
+        });
+
+        it("keeps nothing when the type does not have the literal key", () => {
+            const code = transformIn(`export const old = "resume" in circle;`);
+
+            expect(code).toContain("_radius: 2");
+            expect(code).toContain("_detail: {");
+        });
+
+        it("keeps the names of a key with a literal type", () => {
+            const code = transformIn(`
+                const key: "detail" | "radius" = "radius";
+                const check = (name: "detail" | "radius") => name in circle;
+
+                export const found = check(key);
+            `);
+
+            expect(code).toMatch(/\sradius: 2/);
+            expect(code).toMatch(/\sdetail: \{/);
+            expect(code).toContain("_side: 3");
+        });
+
+        it("keeps all names for a key that is not known", () => {
+            const code = transformIn(
+                `export const check = (name: string) => name in circle;`,
+            );
+
+            expect(code).toMatch(/\sradius: 2/);
+            expect(code).toMatch(/\sdetail: \{/);
+            expect(code).toMatch(/\scode: 1/);
+        });
+
+        it("keeps the name of a class member", () => {
+            const code = transformIn(`
+                class RequestError extends Error {
+                    request = "a";
+                    response = "b";
+                }
+
+                const getRequest = (error: Error | RequestError) =>
+                    "request" in error ? error.request : null;
+
+                export const request = getRequest(new RequestError());
+            `);
+
+            expect(code).toMatch(/\srequest = "a"/);
+            expect(code).toContain("error.request :");
+            expect(code).toContain('_response = "b"');
+        });
+
+        it("keeps the names of what a generic function checks", () => {
+            const code = transformIn(`export const found = has(circle);`);
+
+            expect(code).toMatch(/\sradius: 2/);
+        });
+    });
 });
