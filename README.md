@@ -100,6 +100,7 @@ is safe to run over source that is already prefixed by hand.
 | `excludeClasses`      | `[]`                       | Classes whose public members keep their names.                                                       |
 | `excludeMembers`      | `[]`                       | Member names that are never renamed, in any class.                                                   |
 | `excludeFunctions`    | `[]`                       | Functions whose object parameter keys `prefixParameterKeys` leaves alone.                            |
+| `includePackages`     | `[]`                       | Packages in `node_modules` to rename like project code, see below.                                   |
 | `prefixParameterKeys` | `false`                    | Also rename the keys of object parameters of renamed methods, constructors and functions, see below. |
 
 ```json
@@ -382,6 +383,45 @@ type, a variable or another parameter included. So a typed parameter object can
 be passed on as a whole, `super(params)` included, and only untyped patterns
 still need a literal at the call.
 
+## Renaming a bundled package
+
+A package that is bundled with the project, and is not part of its public
+API, can be renamed as well. List it in `includePackages`:
+
+```json
+{
+    "plugins": [
+        [
+            "prefix-private-members",
+            { "entry": "src/index.ts", "includePackages": ["uploader"] }
+        ]
+    ]
+}
+```
+
+Its files are then treated like the project's own. That needs three things:
+
+- The package ships its TypeScript source. Its JavaScript files are not
+  renamed.
+- TypeScript resolves the package to that source, instead of to its
+  declaration files. Map it in the `tsconfig.json`; an import that resolves to
+  something else is a build error.
+
+    ```json
+    {
+        "compilerOptions": {
+            "paths": { "uploader": ["./node_modules/uploader/src/index.ts"] }
+        }
+    }
+    ```
+
+- The bundler resolves the package to the same source, and Babel compiles it
+  with this plugin: don't exclude the package along with the rest of
+  `node_modules`.
+
+The dependencies of the package are not included; list them too if they
+qualify.
+
 ## How references are found
 
 The plugin runs the TypeScript type checker over the file and the files it
@@ -415,7 +455,7 @@ the one named by the `tsconfig` option, so module resolution, `paths` and
 `lib` are the project's own. `tsconfig: false` uses built-in defaults: strict,
 ESNext, bundler module resolution. Every file is treated as a module, as Babel
 does, and `.js` files are included. Project files are the files that are not
-in `node_modules` and not lib files; classes from packages are never renamed,
+in `node_modules`, except for `includePackages`, and not lib files; classes from packages are never renamed,
 and neither are members inherited from them.
 
 ## Development
