@@ -41,7 +41,11 @@ const transformProject = (
     entry: string,
     options: Options = {},
 ): string => {
-    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "prefix-plugin-"));
+    // The real path, as bundlers pass it: TypeScript resolves the symlinks of
+    // files in node_modules, and the temporary directory of macOS is one.
+    const directory = fs.realpathSync(
+        fs.mkdtempSync(path.join(os.tmpdir(), "prefix-plugin-")),
+    );
 
     for (const [name, content] of Object.entries(files)) {
         const file = path.join(directory, name);
@@ -1653,6 +1657,173 @@ describe("classes from packages", () => {
         );
 
         expect(code).toContain("url\n  } = upload");
+    });
+});
+
+describe("includePackages", () => {
+    const files = {
+        "index.ts": `
+            import { Upload } from "uploader";
+
+            export class Field {
+                private upload = new Upload({ endpoint: "/", parallel: 1 });
+
+                public open(): void {
+                    this.upload.start();
+                }
+            }
+        `,
+        "node_modules/uploader/lib/helper.js": `
+            export class Helper {
+                run() {}
+            }
+        `,
+        "node_modules/uploader/lib/index.d.ts": `
+            export declare class Upload {
+                constructor(options: { endpoint: string; parallel: number });
+                start(): void;
+            }
+        `,
+        "node_modules/uploader/lib/upload.ts": `
+            import { Socket } from "socket";
+
+            export interface UploadOptions {
+                endpoint: string;
+                parallel: number;
+            }
+
+            export class Upload {
+                private socket = new Socket();
+
+                constructor(public options: UploadOptions) {}
+
+                start(): void {
+                    this.socket.connect(this.options.endpoint);
+                }
+            }
+        `,
+        "node_modules/uploader/node_modules/socket/index.ts": `
+            export class Socket {
+                private url = "";
+
+                connect(url: string): void {
+                    this.url = url;
+                }
+            }
+        `,
+        "node_modules/uploader/package.json": JSON.stringify({
+            name: "uploader",
+            types: "lib/index.d.ts",
+        }),
+        "tsconfig.json": JSON.stringify({
+            compilerOptions: {
+                module: "esnext",
+                moduleResolution: "bundler",
+                paths: {
+                    uploader: ["./node_modules/uploader/lib/upload.ts"],
+                },
+                strict: true,
+                target: "esnext",
+            },
+        }),
+    };
+    const uploadFile = "node_modules/uploader/lib/upload.ts";
+    const includeOptions: Options = {
+        entry: "index.ts",
+        includePackages: ["uploader"],
+        tsconfig: "tsconfig.json",
+    };
+
+    it("renames the source of the package", () => {
+        const code = transformProject(files, uploadFile, includeOptions);
+
+        expect(code).toContain("_start()");
+        expect(code).toContain("this._options._endpoint");
+    });
+
+    it("renames the references to the package in the project", () => {
+        const code = transformProject(files, "index.ts", includeOptions);
+
+        expect(code).toContain("open()");
+        expect(code).toContain("this._upload._start()");
+        expect(code).toContain('_endpoint: "/"');
+        expect(code).toContain("_parallel: 1");
+    });
+
+    it("leaves the package alone when it is not included", () => {
+        const options = { ...includeOptions, includePackages: ["upload"] };
+
+        expect(transformProject(files, "index.ts", options)).toContain(
+            "this._upload.start()",
+        );
+
+        expect(transformProject(files, uploadFile, options)).not.toContain(
+            "_start",
+        );
+    });
+
+    it("keeps the names of what the public API reaches", () => {
+        const code = transformProject(
+            {
+                ...files,
+                "index.ts": `export { Upload } from "uploader";`,
+            },
+            uploadFile,
+            includeOptions,
+        );
+
+        expect(code).toContain("start()");
+        expect(code).not.toContain("_start()");
+        expect(code).toContain("this._socket");
+        expect(code).toContain("this.options.endpoint");
+    });
+
+    it("does not include the dependencies of the package", () => {
+        expect(transformProject(files, uploadFile, includeOptions)).toContain(
+            "this._socket.connect(",
+        );
+
+        expect(
+            transformProject(
+                files,
+                "node_modules/uploader/node_modules/socket/index.ts",
+                includeOptions,
+            ),
+        ).not.toContain("_url");
+    });
+
+    it("does not rename the JavaScript of the package", () => {
+        const code = transformProject(
+            files,
+            "node_modules/uploader/lib/helper.js",
+            includeOptions,
+        );
+
+        expect(code).not.toContain("_run");
+    });
+
+    it.each([
+        ["an import", `import { Upload } from "uploader"; new Upload();`],
+        ["a re-export", `export { Upload } from "uploader";`],
+        ["a dynamic import", `export const load = () => import("uploader");`],
+        ["an import type", `export type U = import("uploader").Upload;`],
+    ])("throws when %s resolves to a declaration file", (_name, code) => {
+        expect(() =>
+            transformProject({ ...files, "index.ts": code }, "index.ts", {
+                ...includeOptions,
+                tsconfig: false,
+            }),
+        ).toThrow(/"uploader" at .*index\.ts:1 .*lib\/index\.d\.ts/);
+    });
+
+    it("throws when the package is not found", () => {
+        expect(() =>
+            transformProject(
+                { "index.ts": `export { Upload } from "uploader";` },
+                "index.ts",
+                { ...includeOptions, tsconfig: false },
+            ),
+        ).toThrow("resolves it to nothing");
     });
 });
 

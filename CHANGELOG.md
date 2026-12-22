@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- New option `includePackages`: packages in `node_modules` whose TypeScript
+  source is bundled with the project and renamed like project code.
+
 ## 0.4.2
 
 - Fix: with `entry`, what a project file adds to the globals

@@ -63,6 +63,11 @@ Options
                     (`toString`, `valueOf`, `toJSON`, `then`, the custom
                     element callbacks, ...) are never renamed anyway: they are
                     called by the runtime, not by name in the code.
+    includePackages array, default []: names of packages in node_modules whose
+                    TypeScript source is compiled along with the project, and
+                    is renamed like project code. TypeScript must resolve
+                    their imports to that source (`paths` in the tsconfig),
+                    not to a declaration file.
     prefixParameterKeys
                     boolean, default false: also rename the keys of the object
                     pattern parameters of renamed methods and constructors
@@ -135,6 +140,12 @@ export interface Options {
     excludeFunctions?: string[];
     /** Member names that are never renamed, in any class. Default []. */
     excludeMembers?: string[];
+    /**
+     * Packages in node_modules whose TypeScript source is treated as project
+     * code. TypeScript must resolve their imports to the source, not to a
+     * declaration file. Default [].
+     */
+    includePackages?: string[];
     /** Default "_". */
     prefix?: string;
     /**
@@ -372,6 +383,7 @@ const getProject = (
     tsconfig: false | string | undefined,
     aliases: Record<string, string>,
     entries: string[],
+    includePackages: string[],
 ): Project => {
     const tsconfigPath = findTsconfig(root, tsconfig);
     const key = JSON.stringify([
@@ -379,6 +391,7 @@ const getProject = (
         tsconfigPath,
         Object.entries(aliases),
         entries,
+        includePackages,
     ]);
     let project = projects.get(key);
 
@@ -423,6 +436,34 @@ const isFunctionLike = (node: ts.Node): node is FunctionLike =>
 // same sources.
 const getDeclarationKey = (node: ts.Node): string =>
     `${node.getSourceFile().fileName}:${node.pos}:${node.end}:${node.kind}`;
+
+const NODE_MODULES = "/node_modules/";
+
+// The part of a file name after the innermost node_modules directory, that
+// starts with the package name; null for a file outside node_modules.
+const getPackagePath = (fileName: string): null | string => {
+    const index = fileName.lastIndexOf(NODE_MODULES);
+
+    return index === -1 ? null : fileName.slice(index + NODE_MODULES.length);
+};
+
+// JavaScript is left out: it has no types to go by.
+const isTypeScriptSource = (file: ts.SourceFile): boolean =>
+    !file.isDeclarationFile && /\.[cm]?tsx?$/.test(file.fileName);
+
+// Whether a string literal names the module of an import or export that
+// brings in names: not `import "module"`.
+const isModuleSpecifier = (node: ts.StringLiteral): boolean => {
+    const { parent } = node;
+
+    return (
+        (ts.isImportDeclaration(parent) && parent.importClause != null) ||
+        ts.isExportDeclaration(parent) ||
+        (ts.isCallExpression(parent) &&
+            parent.expression.kind === ts.SyntaxKind.ImportKeyword) ||
+        (ts.isLiteralTypeNode(parent) && ts.isImportTypeNode(parent.parent))
+    );
+};
 
 const isPrivateOrProtected = (node: ts.Declaration): boolean => {
     const memberAccessibility = getAccessibility(node);
@@ -964,6 +1005,7 @@ export default function prefixPrivateMembers(
     const excludeClasses = new Set(options.excludeClasses ?? []);
     const excludeMembers = new Set(options.excludeMembers ?? []);
     const excludeFunctions = new Set(options.excludeFunctions ?? []);
+    const includePackages = options.includePackages ?? [];
     const root = path.resolve(options.root ?? process.cwd());
     const aliases = options.aliases ?? {};
     const entries = (
@@ -975,6 +1017,13 @@ export default function prefixPrivateMembers(
     ).map((entry) => path.resolve(root, entry));
     // With entries the public API is known, and everything else is renamed.
     const entryMode = entries.length > 0;
+
+    // Whether a module specifier, or a path below node_modules, belongs to a
+    // package in `includePackages`.
+    const isInIncludedPackage = (modulePath: string): boolean =>
+        includePackages.some(
+            (name) => modulePath === name || modulePath.startsWith(`${name}/`),
+        );
 
     // A name that already starts with the prefix is left alone, so that the
     // plugin is idempotent.
@@ -1088,6 +1137,7 @@ export default function prefixPrivateMembers(
                     options.tsconfig,
                     aliases,
                     entries,
+                    includePackages,
                 );
                 const source = project.sources.get(filename);
                 const { code } = state.file;
@@ -1150,10 +1200,52 @@ export default function prefixPrivateMembers(
                 // -------------------------------------------------------
                 // Deciding about class members
 
-                const isProjectFile = (file: ts.SourceFile): boolean =>
-                    !program.isSourceFileFromExternalLibrary(file) &&
-                    !program.isSourceFileDefaultLibrary(file) &&
-                    !file.fileName.includes("/node_modules/");
+                const isProjectFile = (file: ts.SourceFile): boolean => {
+                    const packagePath = getPackagePath(file.fileName);
+
+                    if (packagePath != null) {
+                        return (
+                            isInIncludedPackage(packagePath) &&
+                            isTypeScriptSource(file)
+                        );
+                    }
+
+                    return (
+                        !program.isSourceFileFromExternalLibrary(file) &&
+                        !program.isSourceFileDefaultLibrary(file)
+                    );
+                };
+
+                // The source of an included package is renamed, so a file
+                // that imports it must see that source too: going by a
+                // declaration file, it would keep the names.
+                const checkIncludedImports = (): void => {
+                    if (includePackages.length === 0) {
+                        return;
+                    }
+
+                    for (const node of [...index.byStart.values()].flat()) {
+                        if (
+                            !ts.isStringLiteral(node) ||
+                            !isModuleSpecifier(node) ||
+                            !isInIncludedPackage(node.text)
+                        ) {
+                            continue;
+                        }
+
+                        const file = checker
+                            .getSymbolAtLocation(node)
+                            ?.declarations?.find(ts.isSourceFile);
+
+                        if (!file || !isTypeScriptSource(file)) {
+                            throw new Error(
+                                `prefix-private-members: "${node.text}" at ${describeNode(node)} is in includePackages, but TypeScript resolves it to ${file?.fileName ?? "nothing"} instead of its TypeScript source. Map it to the source with \`paths\` in the tsconfig.`,
+                            );
+                        }
+                    }
+                };
+
+                checkIncludedImports();
 
                 // The class that a class extends: a class declared in a
                 // project file, or something else (a class from a package,
