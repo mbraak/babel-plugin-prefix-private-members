@@ -4,6 +4,10 @@
 
 - New option `includePackages`: packages in `node_modules` whose TypeScript
   source is bundled with the project and renamed like project code.
+- With `entry`, `"key" in obj` keeps only the name `key`, instead of all
+  property names of the type of `obj`.
+- Fix: with `entry`, `"key" in instance` didn't keep the name of a class
+  member, so the check failed after the member was renamed.
 
 ## 0.4.2
 

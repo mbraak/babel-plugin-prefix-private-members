@@ -2050,6 +2050,44 @@ export default function prefixPrivateMembers(
                         escape(checker.getTypeOfSymbol(property));
                     };
 
+                    // The names that a key can be, when its type tells:
+                    // `"kind"`, or a variable of a string literal type.
+                    const getLiteralNames = (
+                        key: ts.Expression,
+                    ): null | string[] => {
+                        const parts = flattenUnion(
+                            checker.getTypeAtLocation(key),
+                        );
+
+                        return parts.every((part) => part.isStringLiteral())
+                            ? parts.map((part) => part.value)
+                            : null;
+                    };
+
+                    // `"kind" in value`: only this name is read at runtime,
+                    // so the other properties can still be renamed. The value
+                    // of the property is not read.
+                    const escapeName = (type: ts.Type, name: string): void => {
+                        for (const part of flattenUnion(type)) {
+                            // What a generic function is called with may have
+                            // the property while the constraint has not.
+                            if (part.flags & ts.TypeFlags.TypeParameter) {
+                                escape(part);
+                                continue;
+                            }
+
+                            const property = checker.getPropertyOfType(
+                                part,
+                                name,
+                            );
+
+                            // A class member too: `"request" in error`.
+                            if (property && hasProjectDeclaration(property)) {
+                                union(addSymbol(property), KEPT);
+                            }
+                        }
+                    };
+
                     const linked = new Map<ts.Type, Set<ts.Type>>();
 
                     // A value of type `source` flows into `target`.
@@ -2568,7 +2606,18 @@ export default function prefixPrivateMembers(
                                     checker.getTypeAtLocation(node.left),
                                 );
                             } else if (operator === ts.SyntaxKind.InKeyword) {
-                                escape(checker.getTypeAtLocation(node.right));
+                                const names = getLiteralNames(node.left);
+                                const type = checker.getTypeAtLocation(
+                                    node.right,
+                                );
+
+                                if (names) {
+                                    for (const name of names) {
+                                        escapeName(type, name);
+                                    }
+                                } else {
+                                    escape(type);
+                                }
                             }
                         } else if (
                             ts.isReturnStatement(node) &&
