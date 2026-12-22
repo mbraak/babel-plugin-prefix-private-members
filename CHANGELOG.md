@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.2
 
 - Fix: with `entry`, what a project file adds to the globals
   (`declare global { interface Window { init: typeof init } }`) or to a
