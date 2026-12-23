@@ -423,6 +423,37 @@ Its files are then treated like the project's own. That needs three things:
 The dependencies of the package are not included; list them too if they
 qualify.
 
+## JavaScript
+
+JavaScript files work too, with the types that TypeScript finds in them. A
+member is private when its JSDoc says so:
+
+```js
+class Tree {
+    /** @private */
+    render() {} //  ->  _render
+}
+```
+
+**The code breaks where a type is missing.** A parameter without a type is
+`any`, so a reference through it keeps its name while the member is renamed.
+That is not a build error:
+
+```js
+const draw = (tree) => tree.render(); //  ->  tree.render(), which is gone
+
+/** @param {Tree} tree */
+const drawTyped = (tree) => tree.render(); //  ->  tree._render()
+```
+
+- With only `@private` and `@protected` members this is a small risk: most
+  references to them go through `this`.
+- Use `prefixPublicMembers` and `entry` only when the project passes `tsc` with
+  `checkJs` and `strict`, which reports the parameters without a type.
+
+A property that is only assigned in the constructor (`this.name = name`), and
+not declared as a class field, keeps its name.
+
 ## How references are found
 
 The plugin runs the TypeScript type checker over the file and the files it

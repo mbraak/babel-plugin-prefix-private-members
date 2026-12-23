@@ -1827,6 +1827,85 @@ describe("includePackages", () => {
     });
 });
 
+describe("JavaScript", () => {
+    const files = {
+        "index.js": `
+            import { Tree } from "./tree.js";
+
+            const draw = (tree) => tree.render();
+
+            /** @param {Tree} tree */
+            const drawTyped = (tree) => tree.render();
+
+            export const run = () => {
+                const created = new Tree("a");
+
+                return [created.render(), draw(created), drawTyped(created)];
+            };
+        `,
+        "tree.js": `
+            export class Tree {
+                level = 0;
+
+                /** @private */
+                secret = 1;
+
+                constructor(name) {
+                    this.name = name;
+                }
+
+                render() {
+                    return this.update() + this.level + this.name;
+                }
+
+                /** @protected */
+                update() {
+                    return this.secret;
+                }
+            }
+        `,
+    };
+
+    it("renames the members that JSDoc marks as private or protected", () => {
+        const code = transformProject(files, "tree.js");
+
+        expect(code).toContain("_secret = 1");
+        expect(code).toContain("return this._secret");
+        expect(code).toContain("_update()");
+        expect(code).toContain("this._update() + this.level");
+        expect(code).toMatch(/\srender\(\)/);
+    });
+
+    it.each<[string, Options]>([
+        ["prefixPublicMembers", { prefixPublicMembers: true }],
+        ["entry", { entry: "index.js" }],
+    ])("renames public members with %s", (_name, options) => {
+        const tree = transformProject(files, "tree.js", options);
+
+        expect(tree).toContain("_level = 0");
+        expect(tree).toContain("_render()");
+
+        const index = transformProject(files, "index.js", options);
+
+        expect(index).toContain("created._render()");
+        expect(index).toContain("drawTyped = tree => tree._render()");
+    });
+
+    it("keeps a property that is only assigned in the constructor", () => {
+        const code = transformProject(files, "tree.js", { entry: "index.js" });
+
+        expect(code).toContain("this.name = name");
+        expect(code).toContain("+ this.name");
+    });
+
+    // A limitation, see "JavaScript" in the README
+    it("does not follow a parameter without a type", () => {
+        const code = transformProject(files, "index.js", { entry: "index.js" });
+
+        expect(code).toContain("draw = tree => tree.render()");
+    });
+});
+
 describe("object patterns", () => {
     const publicOptions: Options = { prefixPublicMembers: true };
 

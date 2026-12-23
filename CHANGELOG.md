@@ -8,6 +8,7 @@
   property names of the type of `obj`.
 - Fix: with `entry`, `"key" in instance` didn't keep the name of a class
   member, so the check failed after the member was renamed.
+- Document how the plugin works on JavaScript files.
 
 ## 0.4.2
 
